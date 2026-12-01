@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 1 Dec 2026 18:04:12 +0530
+Subject: [PATCH] CodeMap: record entries after a context restore or from
+ native code
+
+Adds extension record kind 2 (version 1), written when bit 1 (value 2) of
+CodeMapExtensions is set. The 16-byte payload is the file id (u64), the
+offset of the entry from the start of the file mapping (u32) and one flag
+(u32); the record is 36 bytes. An entry and a flag are recorded once per
+process, only for entries in mapped files.
+
+Flags:
+- bit 0, context restore: execution continued at the entry after the
+  thread's context was replaced. On ARM64EC this is a context loaded by
+  SyncThreadContext (NtContinue, a context restore for an unwind or
+  longjmp, NtSetContextThread, the end of exception dispatch) at a RIP that
+  is not native code and differs from the last RIP, so a suspend and
+  resume at the same place is not recorded. On WoW64 it is a syscall after
+  which the RIP is not the return address.
+- bit 1, from native code (ARM64EC only): native code called the entry,
+  or returned to it when the call-ret stack did not predict the return.
+  The JIT entry from native code leaves a marker in the indirect branch
+  site field, so the dispatcher check that CodeMapIndirectBranches adds
+  hands the entry to the recording code. With this bit on and
+  CodeMapIndirectBranches off, only that check is emitted: no L1 slices
+  are dropped and no indirect branch pairs are recorded.
+
+With the option off the dispatcher code and the code map are unchanged.
+---
+ FEXCore/Source/Interface/Context/Context.h    | 22 ++++++++++
+ FEXCore/Source/Interface/Core/CodeCache.cpp   | 15 +++++++
+ FEXCore/Source/Interface/Core/Core.cpp        | 36 +++++++++++++--
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 29 +++++++++---
+ FEXCore/include/FEXCore/Core/CodeCache.h      | 23 ++++++++++
+ FEXCore/include/FEXCore/Core/Context.h        |  5 +++
+ Source/Windows/ARM64EC/Module.cpp             |  8 ++++
+ Source/Windows/WOW64/Module.cpp               |  6 +++
+ unittests/APITests/CodeMap.cpp                | 44 +++++++++++++++++++
+ 9 files changed, 180 insertions(+), 8 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 5368a55..7d457d0 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -224,6 +224,7 @@ public:
+       Writer->SetExtensionMask(Config.CodeMapExtensions);
+     }
+     RecordCodeWrites = Writer && Writer->IsExtensionEnabled(CodeMap::CodeWrite::Kind);
++    RecordEntryFlagsEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::EntryFlags::Kind);
+     CodeMapWriter = std::move(Writer);
+   }
+ 
+@@ -233,6 +234,10 @@ public:
+     }
+   }
+ 
++  bool IsCodeMapExtensionEnabled(uint8_t Kind) const override {
++    return (Config.CodeMapExtensions & CodeMap::Extension::KindBit(Kind)) != 0;
++  }
++  void RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) override;
+   void RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) override;
+ 
+   void FlushCodeMapAtExit(bool MayBlock) override {
+@@ -470,6 +475,23 @@ public:
+   fextl::set<std::pair<uint64_t, uint64_t>> IndirectBranchPairs;
+   uint64_t IndirectSampleStartMS {};
+ 
++  // Code map extension kind 2 (CodeMap::EntryFlags). Native code entering the JIT leaves this value in
++  // CpuStateFrame::IndirectBranchSite, so the dispatcher's indirect branch check passes the entry to
++  // SampleIndirectBranch.
++  static constexpr uint64_t EntryFromNativeSite = 1;
++  static constexpr size_t MaxEntryFlags = 1 << 20;
++  bool RecordEntryFlagsEnabled {};
++  bool SampleNativeEntries() const {
++#ifdef ARCHITECTURE_arm64ec
++    return (Config.CodeMapExtensions & CodeMap::Extension::KindBit(CodeMap::EntryFlags::Kind)) != 0;
++#else
++    return false;
++#endif
++  }
++  std::mutex EntryFlagsMutex;
++  // Address << 2 | flag for each entry and flag that was recorded.
++  fextl::unordered_set<uint64_t> EntryFlagsSeen;
++
+   // Code map extension kind 3 (CodeMap::CodeWrite).
+   static constexpr size_t MaxCodeWritePages = 1 << 16;
+   static constexpr size_t MaxCodeHashes = 1 << 20;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 3f737ef..f745ec4 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -313,6 +313,21 @@ void CodeMapWriter::AppendExtension(uint8_t Kind, uint8_t Version, std::span<con
+   AppendData(std::as_bytes(std::span {Data, TotalSize}));
+ }
+ 
++void CodeMapWriter::AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo& Section, uint64_t Address, uint32_t Flags) {
++  if (!IsExtensionEnabled(CodeMap::EntryFlags::Kind) || !IsWriteEnabled(Section)) {
++    return;
++  }
++
++  if (Address < Section.FileStartVA || Address - Section.FileStartVA > std::numeric_limits<uint32_t>::max()) {
++    return;
++  }
++
++  RegisterFile(Section.FileInfo);
++
++  const CodeMap::EntryFlags Data {Section.FileInfo.FileId, static_cast<uint32_t>(Address - Section.FileStartVA), Flags};
++  AppendExtension(CodeMap::EntryFlags::Kind, CodeMap::EntryFlags::Version, std::as_bytes(std::span {&Data, 1}));
++}
++
+ void CodeMapWriter::AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo& Section, uint64_t Address, uint8_t Reason) {
+   if (!IsExtensionEnabled(CodeMap::CodeWrite::Kind) || !IsWriteEnabled(Section)) {
+     return;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ae5c914..7227950 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -512,7 +512,7 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
+     Thread->SymbolBuffer = JITSymbols::AllocateBuffer();
+   }
+ 
+-  if (Config.CodeMapIndirectBranches) {
++  if (Config.CodeMapIndirectBranches || SampleNativeEntries()) {
+     Thread->CurrentFrame->IndirectBranchSeen =
+       static_cast<uint64_t*>(FEXCore::Allocator::calloc(IndirectBranchSeenEntries * 2, sizeof(uint64_t)));
+     Thread->CurrentFrame->IndirectBranchCountdown = IndirectBranchSampleDispatches;
+@@ -540,14 +540,44 @@ uint64_t ContextImpl::SampleIndirectBranch(FEXCore::Core::CpuStateFrame* Frame)
+     Slot[0] = Site;
+     Slot[1] = Target;
+     if (CTX->CodeMapWriter) {
+-      CTX->RecordIndirectBranch(Thread, Site, Target);
++      if (Site == EntryFromNativeSite) {
++        CTX->RecordEntryFlags(Thread, Target, CodeMap::EntryFlags::FromNativeCode);
++      } else {
++        CTX->RecordIndirectBranch(Thread, Site, Target);
++      }
+     }
+   }
+ 
+-  CTX->ResampleIndirectBranches(Thread);
++  if (CTX->Config.CodeMapIndirectBranches) {
++    CTX->ResampleIndirectBranches(Thread);
++  }
+   return 0;
+ }
+ 
++void ContextImpl::RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) {
++  if (!RecordEntryFlagsEnabled || !CodeMapWriter || Address >= (1ULL << 62)) {
++    return;
++  }
++
++  for (uint32_t Flag : {CodeMap::EntryFlags::ContextRestore, CodeMap::EntryFlags::FromNativeCode}) {
++    if (!(Flags & Flag)) {
++      continue;
++    }
++    {
++      std::scoped_lock lk(EntryFlagsMutex);
++      if (EntryFlagsSeen.size() >= MaxEntryFlags ||
++          !EntryFlagsSeen.insert(Address << 2 | (Flag == CodeMap::EntryFlags::ContextRestore ? 1 : 2)).second) {
++        continue;
++      }
++    }
++
++    auto Section = SyscallHandler->LookupExecutableFileSection(Thread, Address);
++    if (Section && Section->FileStartVA != 0) {
++      CodeMapWriter->AppendEntryFlags(*Section, Address, Flag);
++    }
++  }
++}
++
+ void ContextImpl::RecordIndirectBranch(FEXCore::Core::InternalThreadState* Thread, uint64_t Site, uint64_t Target) {
+   {
+     std::scoped_lock lk(IndirectBranchPairsMutex);
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index fda249c..4a64e42 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -94,6 +94,9 @@ void Dispatcher::EmitDispatcher() {
+   (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &CompileSingleStep);
+ 
+   ARMEmitter::BiDirectionalLabel LoopTop {};
++  // Code map extension kind 2: native code entering the JIT is recorded through the indirect branch check.
++  const bool SampleNativeEntries = CTX->SampleNativeEntries();
++  [[maybe_unused]] ARMEmitter::ForwardLabel l_EnterFromNative;
+ 
+ #ifdef ARCHITECTURE_arm64ec
+   (void)b(&LoopTop);
+@@ -128,12 +131,24 @@ void Dispatcher::EmitDispatcher() {
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  if (SampleNativeEntries) {
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_EnterFromNative);
++  } else {
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  }
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+   ret(TMP2);
+ 
++  if (SampleNativeEntries) {
++    // Code map extension kind 2: mark the entry so the indirect branch check at LoopTop records it.
++    (void)Bind(&l_EnterFromNative);
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, FEXCore::Context::ContextImpl::EntryFromNativeSite);
++    str(TMP1, STATE_PTR(CpuStateFrame, IndirectBranchSite));
++    (void)b(&LoopTop);
++  }
++
+   // Enter JIT
+ #endif
+ 
+@@ -147,15 +162,19 @@ void Dispatcher::EmitDispatcher() {
+   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
+ 
+   const bool SampleIndirectBranches = CTX->Config.CodeMapIndirectBranches;
++  const bool CheckIndirectSite = SampleIndirectBranches || SampleNativeEntries;
+   ARMEmitter::ForwardLabel l_IndirectSite;
+   ARMEmitter::ForwardLabel l_IndirectSample;
+   ARMEmitter::ForwardLabel l_IndirectSampleHandler;
+   ARMEmitter::BiDirectionalLabel l_IndirectSiteDone;
+-  if (SampleIndirectBranches) {
+-    // An indirect jump or call that missed the L1 cache left its guest RIP here.
++  if (CheckIndirectSite) {
++    // An indirect jump or call that missed the L1 cache left its guest RIP here, or native code entering the JIT
++    // left EntryFromNativeSite.
+     ldr(TMP1, STATE_PTR(CpuStateFrame, IndirectBranchSite));
+     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_IndirectSite);
+     (void)Bind(&l_IndirectSiteDone);
++  }
++  if (SampleIndirectBranches) {
+     ldr(TMP1, STATE_PTR(CpuStateFrame, IndirectBranchCountdown));
+     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+     str(TMP1, STATE_PTR(CpuStateFrame, IndirectBranchCountdown));
+@@ -364,7 +383,7 @@ void Dispatcher::EmitDispatcher() {
+     br(TMP1);
+   }
+ 
+-  if (SampleIndirectBranches) {
++  if (CheckIndirectSite) {
+     // Pairs already in this thread's table skip the call. Flags are live, so compare with sub + cbnz.
+     (void)Bind(&l_IndirectSite);
+     ldr(TMP2, STATE_PTR(CpuStateFrame, IndirectBranchSeen));
+@@ -710,7 +729,7 @@ void Dispatcher::EmitDispatcher() {
+   dc64(reinterpret_cast<uintptr_t>(CTX));
+   (void)Bind(&l_Sleep);
+   dc64(reinterpret_cast<uint64_t>(SleepThread));
+-  if (SampleIndirectBranches) {
++  if (CheckIndirectSite) {
+     (void)Bind(&l_IndirectSampleHandler);
+     dc64(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::SampleIndirectBranch));
+   }
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index 9e6f411..cd264e4 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -176,6 +176,26 @@ struct CodeMap {
+   };
+   static_assert(sizeof(CodeWrite) == 16);
+ 
++  // Extension kind 2: how a code map entry was entered. Recorded once per entry and flag.
++  struct FEX_PACKED EntryFlags {
++    static constexpr uint8_t Kind = 2;
++    static constexpr uint8_t Version = 1;
++
++    enum Flags : uint32_t {
++      // Execution continued at the entry after the thread's context was replaced: NtContinue, a context restore for
++      // an unwind or longjmp, NtSetContextThread, or the end of exception or APC dispatch.
++      ContextRestore = 1U << 0,
++      // Native code called or returned to the entry (ARM64EC only). Returns that the call-ret stack predicts are not
++      // seen.
++      FromNativeCode = 1U << 1,
++    };
++
++    CodeMapFileId FileId;
++    uint32_t Offset;
++    uint32_t Flags;
++  };
++  static_assert(sizeof(EntryFlags) == 16);
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -237,6 +257,9 @@ public:
+   // Appends an extension record (see CodeMap::Extension). Does nothing if the kind is not enabled.
+   void AppendExtension(uint8_t Kind, uint8_t Version, std::span<const std::byte> Payload);
+ 
++  // Appends an extension kind 2 record for the entry at Address.
++  void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
++
+   // Appends an extension kind 3 record for the page that holds Address.
+   void AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Reason);
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index b01a669..e82d320 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -145,6 +145,11 @@ public:
+   virtual void FlushAndCloseCodeMap() = 0;
+   // Commits buffered code map data when the process ends; the code map stays open. See CodeMapWriter::FlushAtExit.
+   virtual void FlushCodeMapAtExit(bool MayBlock) = 0;
++  // True if code map records of this extension kind are written.
++  FEX_DEFAULT_VISIBILITY virtual bool IsCodeMapExtensionEnabled(uint8_t Kind) const = 0;
++  // Records in the code map (extension kind 2) that the entry at Address was entered in the way Flags describes.
++  // Flags is a CodeMap::EntryFlags::Flags value.
++  FEX_DEFAULT_VISIBILITY virtual void RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) = 0;
+   // Records in the code map (extension kind 3) each page in the range that holds translated code of a file.
+   // Call it before the range is invalidated. Reason is a CodeMap::CodeWrite::Reasons value.
+   FEX_DEFAULT_VISIBILITY virtual void
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 22bc1d1..a48646d 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1166,7 +1166,15 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+ 
+   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
++  const uint64_t PreviousRIP = Thread->CurrentFrame->State.rip;
+   Exception::LoadStateFromECContext(Thread, *Context);
++
++  // Code map extension kind 2. A resume at the same RIP (thread suspend and resume) is not a new entry, and a context
++  // that continues in native code does not enter the JIT here.
++  const uint64_t RIP = Thread->CurrentFrame->State.rip;
++  if (RIP != PreviousRIP && CTX->IsCodeMapExtensionEnabled(FEXCore::CodeMap::EntryFlags::Kind) && !RtlIsEcCode(RIP)) {
++    CTX->RecordEntryFlags(Thread, RIP, FEXCore::CodeMap::EntryFlags::ContextRestore);
++  }
+ }
+ 
+ NTSTATUS ProcessInit() {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 0937fc1..b432e56 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -518,6 +518,12 @@ public:
+       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
++
++      // Code map extension kind 2: the syscall replaced the thread's context (NtContinue, NtSetContextThread, or
++      // exception or APC dispatch), so execution continues somewhere else than the return address.
++      if (Frame->State.rip != ReturnRIP && CTX->IsCodeMapExtensionEnabled(FEXCore::CodeMap::EntryFlags::Kind)) {
++        CTX->RecordEntryFlags(Frame->Thread, Frame->State.rip, FEXCore::CodeMap::EntryFlags::ContextRestore);
++      }
+     }
+   }
+ 
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 96ad07c..a0d8f22 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -197,3 +197,47 @@ TEST_CASE("CodeMap - code write records") {
+   REQUIRE(Parsed.contains(MainFileId));
+   CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000});
+ }
++
++TEST_CASE("CodeMap - entry flag records") {
++  TempFileOpener Plain, Off, On;
++  TestImage Image;
++  auto Write = [&](TempFileOpener& Opener, uint32_t Mask, bool WithRecords) {
++    {
++      FEXCore::CodeMapWriter Writer(Opener, true);
++      Writer.SetExtensionMask(Mask);
++      Writer.AppendSetMainExecutable(Image.File, true);
++      Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++      if (WithRecords) {
++        Writer.AppendEntryFlags(Image.Section, MainBase + 0x1abc, CodeMap::EntryFlags::ContextRestore);
++        Writer.AppendEntryFlags(Image.Section, MainBase + 0x2000, CodeMap::EntryFlags::FromNativeCode);
++      }
++      Writer.AppendBlock(Image.Section, MainBase + 0x1abc);
++    }
++    return Opener.Read();
++  };
++
++  const auto PlainBytes = Write(Plain, 0, false);
++  CHECK(Write(Off, 0, true) == PlainBytes);
++  // Kind 3 alone does not write kind 2 records.
++  TempFileOpener OtherKind;
++  CHECK(Write(OtherKind, CodeMap::Extension::KindBit(CodeMap::CodeWrite::Kind), true) == PlainBytes);
++
++  const auto OnBytes = Write(On, CodeMap::Extension::KindBit(CodeMap::EntryFlags::Kind), true);
++  REQUIRE(OnBytes.size() == PlainBytes.size() + 2 * 36);
++  const size_t First = PlainBytes.size() - 12;
++  const uint8_t Expected[36] = {
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xdc, 0xff, 0xff, 0xff, // marker
++    2,    1,    0,    0,    16,   0,    0,    0,                            // kind 2, version 1, payload 16 bytes
++    0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,                         // file id
++    0xbc, 0x1a, 0x00, 0x00,                                                 // offset 0x1abc
++    1,    0,    0,    0,                                                    // flags: context restore
++  };
++  CHECK(memcmp(OnBytes.data() + First, Expected, sizeof(Expected)) == 0);
++  CHECK(OnBytes[First + 36 + 28] == 0x00);
++  CHECK(OnBytes[First + 36 + 29] == 0x20);
++  CHECK(OnBytes[First + 36 + 32] == CodeMap::EntryFlags::FromNativeCode);
++
++  const auto Parsed = On.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x1abc});
++}
