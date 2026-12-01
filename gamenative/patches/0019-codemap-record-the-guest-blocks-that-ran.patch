@@ -1,0 +1,884 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 1 Dec 2026 20:42:13 +0530
+Subject: [PATCH] CodeMap: record the guest blocks that ran
+
+Adds extension record kind 1 (version 1), written when bit 0 (value 1)
+of CodeMapExtensions is set. It records the start of each decoded guest
+block of a mapped file that ran at least once, also inside multiblock
+regions, where only some of the compiled blocks run.
+
+With the bit set, GenerateIR adds a CodeMapBlockMarker op at the start
+of each decoded block of a region in a mapped file. The JIT emits it as
+one branch to a stub after the region code. The stub passes 12 bytes of
+data (offsets from the region start: the data, the branch, and the guest
+block from the region entry) to a dispatcher handler. The handler saves
+the guest state as the CPUID op does, calls CodeMapBlockExecuted and
+continues after the branch. CodeMapBlockExecuted records the block once
+per process and replaces the branch with a nop (one 32-bit store and an
+instruction cache flush, as block linking does). After the first run a
+block costs one nop. The stub holds offsets only, so cached code needs no
+new relocation, and cached code is always saved before it runs.
+
+Bit 0 changes the generated code, so it is added to the code cache
+configuration key when it is set. A configuration without it keeps its
+key.
+
+Record payload: file id (u64), page count (u32), then for each 4 KiB
+page of the file mapping in ascending order: page gap (LEB128), number
+of blocks - 1 (LEB128), a Rice parameter K (u8, 0..12) and the gaps
+between the block offsets in the page, Rice coded, padded to a byte. A
+record holds at most 4000 payload bytes. Blocks are written when 131072
+are pending, when the oldest pending block is 10 seconds old, and when
+the process ends (with the code map flush at exit). A page can appear in
+more than one record: readers merge the sets.
+
+With the bit clear nothing changes: no IR op, no stub, no handler, the
+same CpuStateFrame offsets (the new field is at the end), the same cache
+key and the same code map bytes.
+
+APITests: a test vector for kind 1, a round trip over many pages with
+record splits, the parser skip, and decoder checks for bad payloads.
+---
+ FEXCore/Source/Interface/Config/Config.cpp    |   7 +
+ .../Source/Interface/Config/Config.json.in    |   4 +-
+ FEXCore/Source/Interface/Context/Context.h    |  36 +++
+ FEXCore/Source/Interface/Core/CodeCache.cpp   | 212 ++++++++++++++++++
+ FEXCore/Source/Interface/Core/Core.cpp        | 116 ++++++++++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  |  33 +++
+ .../Interface/Core/Dispatcher/Dispatcher.h    |   1 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  16 ++
+ FEXCore/Source/Interface/Core/JIT/JITClass.h  |   8 +
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp |   9 +
+ FEXCore/Source/Interface/IR/IR.json           |   6 +
+ FEXCore/include/FEXCore/Core/CodeCache.h      |  37 +++
+ FEXCore/include/FEXCore/Core/CoreState.h      |   4 +
+ unittests/APITests/CodeMap.cpp                | 123 ++++++++++
+ 14 files changed, 611 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.cpp b/FEXCore/Source/Interface/Config/Config.cpp
+index cd452b9..63e578c 100644
+--- a/FEXCore/Source/Interface/Config/Config.cpp
++++ b/FEXCore/Source/Interface/Config/Config.cpp
+@@ -550,6 +550,13 @@ fextl::string SerializeForCache() {
+ #define OPT_STRARRAY(group, enum, json, default) // Unsupported.
+ #define OPT_STRENUM(group, enum, json, default)  // Unsupported.
+ #include <FEXCore/Config/ConfigValues.inl>
++
++  // CodeMapExtensions does not affect code generation, except bit 0 (executed blocks): it adds a marker to each block.
++  // Only a set bit is added, so the key of a configuration without it is unchanged.
++  if (FEXCore::Config::Get_CODEMAPEXTENSIONS() & 1) {
++    append_string_triple(Config, FEXCore::Config::GetConfigJSONName(ConfigOption::CONFIG_CODEMAPEXTENSIONS),
++                         ConfigOption::CONFIG_CODEMAPEXTENSIONS, 1);
++  }
+   return Config;
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index b10e3bd..32743e0 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -51,7 +51,9 @@
+         "AffectsCodeGen": "false",
+         "Desc": [
+           "Kinds of extension records to write in code maps, as a bit mask: bit (kind - 1) enables a kind",
+-          "2: entries after a context restore or from native code; 4: code pages written after translation",
++          "1: guest blocks that ran (adds a one-time marker to each translated block of a mapped file; caches",
++          "must be generated with the same bit); 2: entries after a context restore or from native code;",
++          "4: code pages written after translation",
+           "0 writes none, and the code map is the same as without this option"
+         ]
+       },
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index f0f788a..1e635f5 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -225,6 +225,7 @@ public:
+     }
+     RecordCodeWrites = Writer && Writer->IsExtensionEnabled(CodeMap::CodeWrite::Kind);
+     RecordEntryFlagsEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::EntryFlags::Kind);
++    RecordExecutedBlocks = Writer && Writer->IsExtensionEnabled(CodeMap::ExecutedBlocks::Kind);
+     CodeMapWriter = std::move(Writer);
+   }
+ 
+@@ -242,6 +243,7 @@ public:
+ 
+   void FlushCodeMapAtExit(bool MayBlock) override {
+     if (CodeMapWriter) {
++      WriteExecutedBlocksAtExit(MayBlock);
+       CodeMapWriter->FlushAtExit(MayBlock);
+     }
+   }
+@@ -492,6 +494,40 @@ public:
+   // Address << 2 | flag for each entry and flag that was recorded.
+   fextl::unordered_set<uint64_t> EntryFlagsSeen;
+ 
++  // Code map extension kind 1 (CodeMap::ExecutedBlocks).
++  // Data that each one-time block marker passes to CodeMapBlockExecuted. Offsets are from the start of the region
++  // (its JITCodeHeader).
++  struct CodeMapBlockMarkerData {
++    uint32_t DataOffset;
++    uint32_t HeadOffset;
++    uint32_t GuestEntryOffset;
++  };
++  static_assert(sizeof(CodeMapBlockMarkerData) == 12);
++  bool EmitBlockMarkers() const {
++    return (Config.CodeMapExtensions & CodeMap::Extension::KindBit(CodeMap::ExecutedBlocks::Kind)) != 0;
++  }
++  // Called from JIT code (through the dispatcher's block marker handler) on the first run of a marked block.
++  static void CodeMapBlockExecuted(FEXCore::Core::CpuStateFrame* Frame, const CodeMapBlockMarkerData* Data);
++  void RecordExecutedBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
++  // Writes the pending block starts. Called with ExecutedBlocksMutex held.
++  void WriteExecutedBlocks();
++  void WriteExecutedBlocksAtExit(bool MayBlock);
++  static constexpr size_t MaxExecutedBlocks = 1 << 22;
++  static constexpr size_t ExecutedBlocksWriteCount = 1 << 17;
++  static constexpr uint64_t ExecutedBlocksWriteMS = 10'000;
++  bool RecordExecutedBlocks {};
++  std::mutex ExecutedBlocksMutex;
++  // Files seen, by index; the index is the high half of the keys below.
++  fextl::vector<CodeMapFileId> ExecutedBlockFiles;
++  fextl::unordered_map<CodeMapFileId, uint32_t> ExecutedBlockFileIndex;
++  // FileIndex << 20 | page number: sorted offsets in the page of the block starts that were recorded.
++  fextl::unordered_map<uint64_t, fextl::vector<uint16_t>> ExecutedBlockPages;
++  size_t ExecutedBlockCount {};
++  // FileIndex << 32 | offset in the file mapping: recorded, not yet written.
++  fextl::vector<uint64_t> PendingExecutedBlocks;
++  uint64_t PendingExecutedBlocksSinceMS {};
++  bool ExecutedBlocksWriteThrough {};
++
+   // Code map extension kind 3 (CodeMap::CodeWrite).
+   static constexpr size_t MaxCodeWritePages = 1 << 16;
+   static constexpr size_t MaxCodeHashes = 1 << 20;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index f745ec4..05bc3e0 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -344,6 +344,218 @@ void CodeMapWriter::AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo& Se
+   AppendExtension(CodeMap::CodeWrite::Kind, CodeMap::CodeWrite::Version, std::as_bytes(std::span {&Data, 1}));
+ }
+ 
++namespace {
++  class ExecutedBlocksBitWriter {
++  public:
++    explicit ExecutedBlocksBitWriter(fextl::vector<std::byte>& Out)
++      : Out {Out} {}
++
++    void PutBit(bool Bit) {
++      if (BitIndex == 0) {
++        Out.push_back(std::byte {0});
++      }
++      if (Bit) {
++        Out.back() |= std::byte(1U << BitIndex);
++      }
++      BitIndex = (BitIndex + 1) & 7;
++    }
++
++  private:
++    fextl::vector<std::byte>& Out;
++    uint32_t BitIndex {};
++  };
++
++  void PutLEB128(fextl::vector<std::byte>& Out, uint32_t Value) {
++    do {
++      uint8_t Byte = Value & 0x7f;
++      Value >>= 7;
++      Out.push_back(std::byte(Byte | (Value ? 0x80 : 0)));
++    } while (Value);
++  }
++
++  // Appends one page entry: page gap, count - 1, K and the Rice-coded gaps between the offsets.
++  void PutExecutedPage(fextl::vector<std::byte>& Out, uint32_t PageGap, std::span<const uint16_t> Offsets) {
++    uint32_t BestK = 0;
++    uint64_t BestBits = ~0ULL;
++    for (uint32_t K = 0; K <= 12; ++K) {
++      uint64_t Bits = 0;
++      int32_t Previous = -1;
++      for (auto Offset : Offsets) {
++        const uint32_t Gap = Offset - Previous - 1;
++        Bits += (Gap >> K) + 1 + K;
++        Previous = Offset;
++      }
++      if (Bits < BestBits) {
++        BestBits = Bits;
++        BestK = K;
++      }
++    }
++
++    PutLEB128(Out, PageGap);
++    PutLEB128(Out, Offsets.size() - 1);
++    Out.push_back(std::byte(BestK));
++    ExecutedBlocksBitWriter Writer {Out};
++    int32_t Previous = -1;
++    for (auto Offset : Offsets) {
++      const uint32_t Gap = Offset - Previous - 1;
++      for (uint32_t i = 0; i < (Gap >> BestK); ++i) {
++        Writer.PutBit(true);
++      }
++      Writer.PutBit(false);
++      for (uint32_t i = 0; i < BestK; ++i) {
++        Writer.PutBit((Gap >> i) & 1);
++      }
++      Previous = Offset;
++    }
++  }
++} // namespace
++
++fextl::vector<fextl::vector<std::byte>> CodeMap::ExecutedBlocks::Encode(CodeMapFileId FileId, std::span<const uint32_t> SortedOffsets) {
++  constexpr size_t PageCountOffset = sizeof(CodeMapFileId);
++  constexpr size_t HeaderBytes = sizeof(CodeMapFileId) + sizeof(uint32_t);
++
++  fextl::vector<fextl::vector<std::byte>> Records;
++  fextl::vector<std::byte> Record;
++  fextl::vector<std::byte> Page;
++  Record.reserve(MaxPayloadBytes + 1024);
++  fextl::vector<uint16_t> PageOffsets;
++  uint32_t PageCount = 0;
++  int64_t PreviousPage = -1;
++
++  const auto StartRecord = [&] {
++    Record.resize(HeaderBytes);
++    memcpy(Record.data(), &FileId, sizeof(FileId));
++    PageCount = 0;
++    PreviousPage = -1;
++  };
++  const auto EndRecord = [&] {
++    if (PageCount) {
++      memcpy(Record.data() + PageCountOffset, &PageCount, sizeof(PageCount));
++      Records.push_back(Record);
++    }
++  };
++
++  StartRecord();
++  for (size_t i = 0; i < SortedOffsets.size();) {
++    const uint32_t PageNumber = SortedOffsets[i] >> 12;
++    PageOffsets.clear();
++    for (; i < SortedOffsets.size() && (SortedOffsets[i] >> 12) == PageNumber; ++i) {
++      PageOffsets.push_back(SortedOffsets[i] & 0xfff);
++    }
++
++    Page.clear();
++    PutExecutedPage(Page, PageNumber - PreviousPage - 1, PageOffsets);
++    if (PageCount && Record.size() + Page.size() > MaxPayloadBytes) {
++      EndRecord();
++      StartRecord();
++      Page.clear();
++      PutExecutedPage(Page, PageNumber, PageOffsets);
++    }
++    Record.insert(Record.end(), Page.begin(), Page.end());
++    ++PageCount;
++    PreviousPage = PageNumber;
++  }
++  EndRecord();
++  return Records;
++}
++
++bool CodeMap::ExecutedBlocks::Decode(std::span<const std::byte> Payload, CodeMapFileId& FileId, fextl::vector<uint32_t>& Offsets) {
++  size_t Index = sizeof(CodeMapFileId) + sizeof(uint32_t);
++  if (Payload.size() < Index) {
++    return false;
++  }
++  uint32_t PageCount;
++  memcpy(&FileId, Payload.data(), sizeof(FileId));
++  memcpy(&PageCount, Payload.data() + sizeof(FileId), sizeof(PageCount));
++  if (PageCount == 0) {
++    return false;
++  }
++
++  const auto GetLEB128 = [&](uint32_t& Value) {
++    Value = 0;
++    for (uint32_t Shift = 0; Shift < 35; Shift += 7) {
++      if (Index >= Payload.size()) {
++        return false;
++      }
++      const auto Byte = std::to_integer<uint32_t>(Payload[Index++]);
++      Value |= (Byte & 0x7f) << Shift;
++      if (!(Byte & 0x80)) {
++        return true;
++      }
++    }
++    return false;
++  };
++
++  const auto FirstOffset = Offsets.size();
++  int64_t PreviousPage = -1;
++  for (uint32_t PageIndex = 0; PageIndex < PageCount; ++PageIndex) {
++    uint32_t PageGap, CountMinusOne;
++    if (!GetLEB128(PageGap) || !GetLEB128(CountMinusOne) || Index >= Payload.size() || CountMinusOne >= 4096) {
++      Offsets.resize(FirstOffset);
++      return false;
++    }
++    const int64_t PageNumber = PreviousPage + 1 + PageGap;
++    const auto K = std::to_integer<uint32_t>(Payload[Index++]);
++    if (K > 12 || PageNumber > 0xfffff) {
++      Offsets.resize(FirstOffset);
++      return false;
++    }
++
++    size_t Bit = 0;
++    const size_t StreamBits = (Payload.size() - Index) * 8;
++    const auto GetBit = [&](uint32_t& Value) {
++      if (Bit >= StreamBits) {
++        return false;
++      }
++      Value = (std::to_integer<uint32_t>(Payload[Index + (Bit >> 3)]) >> (Bit & 7)) & 1;
++      ++Bit;
++      return true;
++    };
++
++    int64_t Previous = -1;
++    for (uint32_t Block = 0; Block <= CountMinusOne; ++Block) {
++      uint32_t Quotient = 0, Value;
++      while (true) {
++        if (!GetBit(Value) || Quotient > 4096) {
++          Offsets.resize(FirstOffset);
++          return false;
++        }
++        if (!Value) {
++          break;
++        }
++        ++Quotient;
++      }
++      uint32_t Remainder = 0;
++      for (uint32_t i = 0; i < K; ++i) {
++        if (!GetBit(Value)) {
++          Offsets.resize(FirstOffset);
++          return false;
++        }
++        Remainder |= Value << i;
++      }
++      const int64_t Offset = Previous + 1 + ((static_cast<int64_t>(Quotient) << K) | Remainder);
++      if (Offset > 0xfff) {
++        Offsets.resize(FirstOffset);
++        return false;
++      }
++      Offsets.push_back(static_cast<uint32_t>(PageNumber << 12 | Offset));
++      Previous = Offset;
++    }
++    Index += (Bit + 7) / 8;
++    PreviousPage = PageNumber;
++  }
++  return true;
++}
++
++void CodeMapWriter::AppendExecutedBlocks(CodeMapFileId FileId, std::span<const uint32_t> SortedOffsets) {
++  if (!IsExtensionEnabled(CodeMap::ExecutedBlocks::Kind)) {
++    return;
++  }
++  for (const auto& Payload : CodeMap::ExecutedBlocks::Encode(FileId, SortedOffsets)) {
++    AppendExtension(CodeMap::ExecutedBlocks::Kind, CodeMap::ExecutedBlocks::Version, Payload);
++  }
++}
++
+ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
+   // See CodeMap::ExternalLibraryInfo
+   auto ExternalFileId = FileInfo.FileId;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 7227950..368809c 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -66,6 +66,7 @@ $end_info$
+ #include <condition_variable>
+ #include <fcntl.h>
+ #include <functional>
++#include <limits>
+ #include <mutex>
+ #include <queue>
+ #include <shared_mutex>
+@@ -554,6 +555,111 @@ uint64_t ContextImpl::SampleIndirectBranch(FEXCore::Core::CpuStateFrame* Frame)
+   return 0;
+ }
+ 
++void ContextImpl::CodeMapBlockExecuted(FEXCore::Core::CpuStateFrame* Frame, const CodeMapBlockMarkerData* Data) {
++  auto Thread = Frame->Thread;
++  auto CTX = static_cast<ContextImpl*>(Thread->CTX);
++
++  const auto RegionBegin = reinterpret_cast<uintptr_t>(Data) - Data->DataOffset;
++  const auto Header = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(RegionBegin);
++  const auto Tail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(RegionBegin + Header->OffsetToBlockTail);
++  CTX->RecordExecutedBlock(Thread, Tail->RIP + Data->GuestEntryOffset);
++
++  // Replace the branch to the marker stub with a nop. Arm allows B and NOP to be exchanged while other cores run the
++  // code; a core that still sees the branch runs the stub once more, and the record is not repeated.
++  constexpr uint32_t NOP = 0xd503201f;
++  auto Head = reinterpret_cast<uint32_t*>(RegionBegin + Data->HeadOffset);
++  std::atomic_ref<uint32_t>(*Head).store(NOP, std::memory_order::relaxed);
++  ARMEmitter::Emitter::ClearICache(Head, sizeof(*Head));
++}
++
++void ContextImpl::RecordExecutedBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
++  if (!RecordExecutedBlocks || !CodeMapWriter) {
++    return;
++  }
++
++  auto Section = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
++  if (!Section || Section->FileStartVA == 0 || GuestRIP < Section->FileStartVA ||
++      GuestRIP - Section->FileStartVA > std::numeric_limits<uint32_t>::max()) {
++    return;
++  }
++  const uint32_t Offset = GuestRIP - Section->FileStartVA;
++  const auto FileId = Section->FileInfo.FileId;
++
++  auto lk = GuardSignalDeferringSection<std::unique_lock>(ExecutedBlocksMutex, Thread);
++  if (ExecutedBlockCount >= MaxExecutedBlocks) {
++    return;
++  }
++
++  auto [FileIt, NewFile] = ExecutedBlockFileIndex.try_emplace(FileId, ExecutedBlockFiles.size());
++  if (NewFile) {
++    if (!CodeMapWriter->PrepareExtensionFile(*Section)) {
++      ExecutedBlockFileIndex.erase(FileIt);
++      return;
++    }
++    ExecutedBlockFiles.push_back(FileId);
++  }
++  const uint64_t FileIndex = FileIt->second;
++
++  auto& Page = ExecutedBlockPages[FileIndex << 20 | Offset >> 12];
++  const uint16_t PageOffset = Offset & 0xfff;
++  auto It = std::lower_bound(Page.begin(), Page.end(), PageOffset);
++  if (It != Page.end() && *It == PageOffset) {
++    return;
++  }
++  Page.insert(It, PageOffset);
++  if (++ExecutedBlockCount == MaxExecutedBlocks) {
++    LogMan::Msg::IFmt("Code map: {} executed blocks recorded, no more are recorded", MaxExecutedBlocks);
++  }
++
++  const auto NowMS =
++    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++  if (PendingExecutedBlocks.empty()) {
++    PendingExecutedBlocksSinceMS = NowMS;
++  }
++  PendingExecutedBlocks.push_back(FileIndex << 32 | Offset);
++
++  if (ExecutedBlocksWriteThrough || PendingExecutedBlocks.size() >= ExecutedBlocksWriteCount ||
++      NowMS - PendingExecutedBlocksSinceMS >= ExecutedBlocksWriteMS) {
++    WriteExecutedBlocks();
++  }
++}
++
++void ContextImpl::WriteExecutedBlocks() {
++  if (PendingExecutedBlocks.empty()) {
++    return;
++  }
++
++  // Sorting by file index, then offset, groups the blocks by file and page.
++  std::sort(PendingExecutedBlocks.begin(), PendingExecutedBlocks.end());
++  fextl::vector<uint32_t> Offsets;
++  for (size_t i = 0; i < PendingExecutedBlocks.size();) {
++    const auto FileIndex = PendingExecutedBlocks[i] >> 32;
++    Offsets.clear();
++    for (; i < PendingExecutedBlocks.size() && (PendingExecutedBlocks[i] >> 32) == FileIndex; ++i) {
++      Offsets.push_back(static_cast<uint32_t>(PendingExecutedBlocks[i]));
++    }
++    CodeMapWriter->AppendExecutedBlocks(ExecutedBlockFiles[FileIndex], Offsets);
++  }
++  PendingExecutedBlocks.clear();
++}
++
++void ContextImpl::WriteExecutedBlocksAtExit(bool MayBlock) {
++  if (!RecordExecutedBlocks) {
++    return;
++  }
++
++  // With MayBlock false the other threads are terminated, and one of them can hold the lock.
++  std::unique_lock lk(ExecutedBlocksMutex, std::defer_lock);
++  if (MayBlock) {
++    lk.lock();
++  } else if (!lk.try_lock()) {
++    return;
++  }
++  WriteExecutedBlocks();
++  // Blocks that run later (for example during DLL detach) are written at once.
++  ExecutedBlocksWriteThrough = true;
++}
++
+ void ContextImpl::RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) {
+   if (!RecordEntryFlagsEnabled || !CodeMapWriter || Address >= (1ULL << 62)) {
+     return;
+@@ -816,6 +922,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     }
+ #endif
+ 
++    // Code map executed blocks: a one-time marker at the start of each block of code in a mapped file.
++    bool MarkBlocks = false;
++    if (EmitBlockMarkers()) [[unlikely]] {
++      auto Section = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
++      MarkBlocks = Section && Section->FileStartVA != 0;
++    }
++
+     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
+       const auto& Block = CodeBlocks[j];
+ 
+@@ -854,6 +967,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+       Thread->OpDispatcher->StartNewBlock();
+ 
+       const uint64_t InstsInBlock = Block.NumInstructions;
++      if (MarkBlocks && InstsInBlock != 0) {
++        Thread->OpDispatcher->_CodeMapBlockMarker(Block.Entry - GuestRIP);
++      }
+       if (InstsInBlock == 0) {
+         // Special case for an empty instruction block.
+         Thread->OpDispatcher->ExitFunction(Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, Block.Entry - GuestRIP));
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 4a64e42..06e3c87 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -684,6 +684,37 @@ void Dispatcher::EmitDispatcher() {
+     (void)b(&LoopTop);
+   }
+ 
++  if (CTX->EmitBlockMarkers()) {
++    // Code map block marker handler (CodeMapExtensions bit 0). A marked block branches here through its stub on the
++    // first run, with TMP1 pointing to the stub's data (Context::ContextImpl::CodeMapBlockMarkerData). Everything else
++    // is live guest state, as in the middle of a block: save it as the CPUID op does around its call.
++    CodeMapBlockMarkerHandler = GetCursorAddress<uint64_t>();
++
++    str<ARMEmitter::IndexType::PRE>(TMP1, ARMEmitter::Reg::rsp, -16);
++    PushDynamicRegs(TMP4);
++    SpillStaticRegs(TMP4);
++
++    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, TMP1);
++    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R());
++    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, reinterpret_cast<uint64_t>(&Context::ContextImpl::CodeMapBlockExecuted));
++    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
++      GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
++    } else {
++      blr(ARMEmitter::Reg::r2);
++    }
++
++    FillStaticRegs();
++    PopDynamicRegs();
++    ldr<ARMEmitter::IndexType::POST>(TMP1, ARMEmitter::Reg::rsp, 16);
++
++    // Continue after the marker: region start (data - DataOffset) + HeadOffset + 4.
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2.W(), TMP3.W(), TMP1, 0);
++    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
++    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
++    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 4);
++    br(TMP1);
++  }
++
+   EmitF64Sin();
+   EmitF64Cos();
+   EmitF64Tan();
+@@ -2783,6 +2814,8 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
+     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+ 
++    Thread->CurrentFrame->CodeMapBlockMarkerHandler = CodeMapBlockMarkerHandler;
++
+     // Fill in the fallback handlers
+     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
+   }
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 6f460fc..835a85b 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -83,6 +83,7 @@ private:
+   uint64_t ThreadPauseHandlerAddressSpillSRA {};
+   uint64_t ThreadDispatchSyscallHandler {};
+   uint64_t ThreadDispatchRemoveCodeEntry {};
++  uint64_t CodeMapBlockMarkerHandler {};
+   uint64_t ExitFunctionLinkerAddress {};
+   uint64_t SignalHandlerReturnAddress {};
+   uint64_t SignalHandlerReturnAddressRT {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index bc0672f..4865adc 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -887,6 +887,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingBlockMarkers.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1019,6 +1020,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  // Code map block marker stubs. A marked block starts with a branch to its stub; the stub passes its data to the
++  // dispatcher's block marker handler, which records the block, replaces the branch with a nop and returns to the
++  // instruction after it. The data holds offsets from the region start only, so the stub needs no relocation.
++  for (auto& Marker : PendingBlockMarkers) {
++    ARMEmitter::ForwardLabel l_Data;
++    BindOrRestart(&Marker.Label);
++    (void)adr(TMP1, &l_Data);
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, CodeMapBlockMarkerHandler));
++    br(TMP2);
++    BindOrRestart(&l_Data);
++    dc32(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin); // DataOffset
++    dc32(Marker.HeadOffset);
++    dc32(Marker.GuestEntryOffset);
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 980a832..385bd48 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -110,6 +110,14 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // One-time code map block markers (CodeMapExtensions bit 0), emitted after the region code.
++  struct PendingBlockMarker {
++    ARMEmitter::ForwardLabel Label;
++    uint32_t HeadOffset;
++    uint32_t GuestEntryOffset;
++  };
++  fextl::vector<PendingBlockMarker> PendingBlockMarkers;
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 137c99c..dc086a5 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -45,6 +45,15 @@ DEF_OP(GuestOpcode) {
+   DebugData->GuestOpcodes.push_back({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ }
+ 
++DEF_OP(CodeMapBlockMarker) {
++  auto Op = IROp->C<IR::IROp_CodeMapBlockMarker>();
++  // One-time branch to the block's marker stub (see EmitJITCode); the first run turns it into a nop.
++  auto& Marker = PendingBlockMarkers.emplace_back();
++  Marker.HeadOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
++  Marker.GuestEntryOffset = Op->GuestEntryOffset;
++  b_OrRestart(&Marker.Label);
++}
++
+ DEF_OP(Fence) {
+   auto Op = IROp->C<IR::IROp_Fence>();
+   switch (Op->Fence) {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 648c7cf..8767da5 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -195,6 +195,12 @@
+         "HasSideEffects": true
+       },
+ 
++      "CodeMapBlockMarker u32:$GuestEntryOffset": {
++        "Desc": ["Start of a guest block: the first run records the block in the code map, then the marker becomes a nop",
++                 "Only emitted when bit 0 of CodeMapExtensions is set"],
++        "HasSideEffects": true
++      },
++
+       "GPR = ValidateCode GPR:$crc, GPR:$Address, u8:$CodeLength": {
+         "HasSideEffects": true,
+         "HasDest": true,
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index d89e46d..fa78178 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -196,6 +196,30 @@ struct CodeMap {
+   };
+   static_assert(sizeof(EntryFlags) == 16);
+ 
++  // Extension kind 1: guest blocks that ran. One record holds block starts of one file, grouped by 4 KiB page of the
++  // file mapping, pages in ascending order. Payload:
++  //   u64 file id, u32 page count, then for each page:
++  //   LEB128 page gap (page - previous page - 1; the previous page is -1 at the start of each record),
++  //   LEB128 number of block starts on the page - 1, u8 K (0..12), then a Rice-coded bit stream: for each block start
++  //   in ascending order, gap = offset in page - previous offset - 1 (previous offset -1) is written as (gap >> K)
++  //   one-bits, a zero-bit and the K low bits of gap, least significant first. Bits fill each byte from bit 0 up;
++  //   the stream ends at the next byte boundary.
++  // A page can appear in later records again with more block starts: readers merge the sets.
++  struct ExecutedBlocks {
++    static constexpr uint8_t Kind = 1;
++    static constexpr uint8_t Version = 1;
++    // Payload bytes before padding at most, so that one record fits in the code map writer's buffer.
++    static constexpr size_t MaxPayloadBytes = 4000;
++
++    // Encodes the block starts (offsets from the start of the file mapping, sorted and unique) of one file into
++    // record payloads (without padding).
++    static fextl::vector<fextl::vector<std::byte>> Encode(CodeMapFileId FileId, std::span<const uint32_t> SortedOffsets);
++
++    // Decodes one payload (padding allowed after the pages). Appends the block starts to Offsets. Returns false if
++    // the payload is not a valid version 1 payload.
++    static bool Decode(std::span<const std::byte> Payload, CodeMapFileId& FileId, fextl::vector<uint32_t>& Offsets);
++  };
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -257,6 +281,19 @@ public:
+   // Appends an extension record (see CodeMap::Extension). Does nothing if the kind is not enabled.
+   void AppendExtension(uint8_t Kind, uint8_t Version, std::span<const std::byte> Payload);
+ 
++  // Registers the file of Section for the extension records that follow. Returns false if nothing is written for it.
++  bool PrepareExtensionFile(const FEXCore::ExecutableFileSectionInfo& Section) {
++    if (!IsWriteEnabled(Section)) {
++      return false;
++    }
++    RegisterFile(Section.FileInfo);
++    return true;
++  }
++
++  // Appends extension kind 1 records for block starts of one file (offsets from the start of the file mapping,
++  // sorted and unique). The file must have been registered with PrepareExtensionFile.
++  void AppendExecutedBlocks(CodeMapFileId FileId, std::span<const uint32_t> SortedOffsets);
++
+   // Appends an extension kind 2 record for the entry at Address.
+   void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
+ 
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index b8ba7fb..20f30b1 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -479,6 +479,9 @@ struct CpuStateFrame {
+   uint64_t IndirectBranchSite {};
+   uint64_t IndirectBranchCountdown {};
+   uint64_t* IndirectBranchSeen {};
++
++  // Code map executed blocks (CodeMapExtensions bit 0): dispatcher code that the one-time block markers branch to.
++  uint64_t CodeMapBlockMarkerHandler {};
+ };
+ static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
+ static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
+@@ -486,6 +489,7 @@ static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers
+                                                                                             "than architecture maximum 32768");
+ 
+ static_assert(offsetof(CpuStateFrame, IndirectBranchSeen) <= 32760, "Indirect branch sampling fields need an ldr immediate offset");
++static_assert(offsetof(CpuStateFrame, CodeMapBlockMarkerHandler) <= 32760, "The block marker handler needs an ldr immediate offset");
+ static_assert(std::is_standard_layout<CpuStateFrame>::value, "This needs to be standard layout");
+ static_assert(sizeof(CpuStateFrame::SynchronousFaultData) == 16, "This needs to be 16 bytes");
+ static_assert(alignof(CpuStateFrame::SynchronousFaultDataStruct) == 8, "This needs to be 8 bytes");
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 64f9cc6..26af11d 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -299,3 +299,126 @@ TEST_CASE("CodeMap - extension record test vectors") {
+   REQUIRE(Parsed.contains(MainFileId));
+   CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x1abc});
+ }
++
++namespace {
++std::vector<uint32_t> DecodeAll(const std::vector<uint8_t>& Map, size_t Offset, size_t* Records = nullptr) {
++  std::vector<uint32_t> Blocks;
++  size_t Count = 0;
++  while (Offset + 20 <= Map.size()) {
++    uint32_t PayloadBytes;
++    memcpy(&PayloadBytes, &Map[Offset + 16], sizeof(PayloadBytes));
++    REQUIRE(Map[Offset + 12] == CodeMap::ExecutedBlocks::Kind);
++    REQUIRE((20 + PayloadBytes) % 12 == 0);
++    FEXCore::CodeMapFileId FileId {};
++    fextl::vector<uint32_t> Offsets;
++    REQUIRE(CodeMap::ExecutedBlocks::Decode(std::as_bytes(std::span {&Map[Offset + 20], PayloadBytes}), FileId, Offsets));
++    CHECK(FileId == MainFileId);
++    Blocks.insert(Blocks.end(), Offsets.begin(), Offsets.end());
++    Offset += 20 + PayloadBytes;
++    ++Count;
++  }
++  CHECK(Offset == Map.size());
++  if (Records) {
++    *Records = Count;
++  }
++  return Blocks;
++}
++} // namespace
++
++// Shared test vector: other readers of code maps check the same bytes.
++TEST_CASE("CodeMap - executed block records") {
++  const auto Kind1 = FromHex("ffffffffffffffffdcffffff010100001c000000887766554433221102000000010309002040c75f6f01000303000000");
++  const std::vector<uint32_t> Offsets = {0x1000, 0x1005, 0x1040, 0x1ffe, 0x3010};
++
++  TempFileOpener Opener;
++  TestImage Image;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::ExecutedBlocks::Kind));
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++    Writer.AppendExecutedBlocks(MainFileId, Offsets);
++  }
++  const auto Bytes = Opener.Read();
++  // Library load (40) and one entry (12) come first.
++  REQUIRE(Bytes.size() == 40 + 12 + Kind1.size());
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.end()) == Kind1);
++  CHECK(DecodeAll(Bytes, 52) == Offsets);
++
++  // The parser skips the record: only the entry is a block.
++  const auto Parsed = Opener.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000});
++
++  // With the kind off, nothing is written.
++  TempFileOpener Off;
++  {
++    FEXCore::CodeMapWriter Writer(Off, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::EntryFlags::Kind));
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++    Writer.AppendExecutedBlocks(MainFileId, Offsets);
++  }
++  CHECK(Off.Read() == std::vector<uint8_t>(Bytes.begin(), Bytes.begin() + 52));
++}
++
++TEST_CASE("CodeMap - executed block records round trip and split") {
++  // Pages of different densities, a full page and a page far away.
++  std::vector<uint32_t> Offsets;
++  uint32_t Seed = 1;
++  for (uint32_t Page = 0; Page < 400; ++Page) {
++    for (uint32_t Offset = 0; Offset < 4096; ++Offset) {
++      Seed = Seed * 1103515245 + 12345;
++      if ((Seed >> 16) % 4096 < (Page % 7) * 20) {
++        Offsets.push_back(Page << 12 | Offset);
++      }
++    }
++  }
++  for (uint32_t Offset = 0; Offset < 4096; ++Offset) {
++    Offsets.push_back(0x500000 | Offset);
++  }
++  Offsets.push_back(0xfffff000);
++  Offsets.push_back(0xffffffff);
++
++  const auto Payloads = CodeMap::ExecutedBlocks::Encode(MainFileId, Offsets);
++  const size_t Records = Payloads.size();
++  for (const auto& Payload : Payloads) {
++    CHECK(Payload.size() <= CodeMap::ExecutedBlocks::MaxPayloadBytes);
++  }
++  CHECK(Records > 1);
++
++  TempFileOpener Opener;
++  TestImage Image;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::ExecutedBlocks::Kind));
++    REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++    Writer.AppendExecutedBlocks(MainFileId, Offsets);
++  }
++  size_t Written = 0;
++  CHECK(DecodeAll(Opener.Read(), 40, &Written) == Offsets);
++  CHECK(Written == Records);
++}
++
++TEST_CASE("CodeMap - executed block decoder rejects bad payloads") {
++  const auto Good = FromHex("887766554433221102000000010309002040c75f6f010003030000");
++  FEXCore::CodeMapFileId FileId {};
++  fextl::vector<uint32_t> Offsets;
++  REQUIRE(CodeMap::ExecutedBlocks::Decode(std::as_bytes(std::span {Good}), FileId, Offsets));
++  CHECK(Offsets.size() == 5);
++
++  const auto Bad = [&](std::vector<uint8_t> Payload) {
++    fextl::vector<uint32_t> Out;
++    return !CodeMap::ExecutedBlocks::Decode(std::as_bytes(std::span {Payload}), FileId, Out) && Out.empty();
++  };
++  // Cut in the bit stream of the second page.
++  CHECK(Bad(std::vector<uint8_t>(Good.begin(), Good.begin() + 24)));
++  // No pages.
++  CHECK(Bad(FromHex("887766554433221100000000")));
++  // K above 12.
++  auto BadK = Good;
++  BadK[14] = 13;
++  CHECK(Bad(BadK));
++  // An offset past the end of the page: one block, K 12, gap 4096 (quotient 1, remainder 0).
++  CHECK(Bad(FromHex("88776655443322110100000000000c010000")));
++}
