@@ -27,20 +27,24 @@ Flags:
   are dropped and no indirect branch pairs are recorded.
 
 With the option off the dispatcher code and the code map are unchanged.
+
+An APITests test checks the bytes of a small code map with one record of
+kind 2, one of kind 3 and one of an unknown kind against fixed test
+vectors.
 ---
- FEXCore/Source/Interface/Context/Context.h    | 22 ++++++++++
- FEXCore/Source/Interface/Core/CodeCache.cpp   | 15 +++++++
- FEXCore/Source/Interface/Core/Core.cpp        | 36 +++++++++++++--
- .../Interface/Core/Dispatcher/Dispatcher.cpp  | 29 +++++++++---
- FEXCore/include/FEXCore/Core/CodeCache.h      | 23 ++++++++++
- FEXCore/include/FEXCore/Core/Context.h        |  5 +++
- Source/Windows/ARM64EC/Module.cpp             |  8 ++++
- Source/Windows/WOW64/Module.cpp               |  6 +++
- unittests/APITests/CodeMap.cpp                | 44 +++++++++++++++++++
- 9 files changed, 180 insertions(+), 8 deletions(-)
+ FEXCore/Source/Interface/Context/Context.h    | 22 +++++
+ FEXCore/Source/Interface/Core/CodeCache.cpp   | 15 +++
+ FEXCore/Source/Interface/Core/Core.cpp        | 36 ++++++-
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 29 +++++-
+ FEXCore/include/FEXCore/Core/CodeCache.h      | 23 +++++
+ FEXCore/include/FEXCore/Core/Context.h        |  5 +
+ Source/Windows/ARM64EC/Module.cpp             |  8 ++
+ Source/Windows/WOW64/Module.cpp               |  6 ++
+ unittests/APITests/CodeMap.cpp                | 99 +++++++++++++++++++
+ 9 files changed, 235 insertions(+), 8 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 5368a55..7d457d0 100644
+index e12ea7d..f0f788a 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -224,6 +224,7 @@ public:
@@ -253,7 +257,7 @@ index fda249c..4a64e42 100644
      dc64(reinterpret_cast<uint64_t>(&FEXCore::Context::ContextImpl::SampleIndirectBranch));
    }
 diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
-index 9e6f411..cd264e4 100644
+index b4c0fc6..d89e46d 100644
 --- a/FEXCore/include/FEXCore/Core/CodeCache.h
 +++ b/FEXCore/include/FEXCore/Core/CodeCache.h
 @@ -176,6 +176,26 @@ struct CodeMap {
@@ -294,7 +298,7 @@ index 9e6f411..cd264e4 100644
    void AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Reason);
  
 diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
-index b01a669..e82d320 100644
+index d8f7751..fbe18d6 100644
 --- a/FEXCore/include/FEXCore/Core/Context.h
 +++ b/FEXCore/include/FEXCore/Core/Context.h
 @@ -145,6 +145,11 @@ public:
@@ -307,7 +311,7 @@ index b01a669..e82d320 100644
 +  // Flags is a CodeMap::EntryFlags::Flags value.
 +  FEX_DEFAULT_VISIBILITY virtual void RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) = 0;
    // Records in the code map (extension kind 3) each page in the range that holds translated code of a file.
-   // Call it before the range is invalidated. Reason is a CodeMap::CodeWrite::Reasons value.
+   // Call it before the range is invalidated. Reason is one CodeMap::CodeWrite::Reasons bit.
    FEX_DEFAULT_VISIBILITY virtual void
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
 index 22bc1d1..a48646d 100644
@@ -347,10 +351,18 @@ index 0937fc1..b432e56 100644
    }
  
 diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
-index 96ad07c..a0d8f22 100644
+index 7a01b8e..64f9cc6 100644
 --- a/unittests/APITests/CodeMap.cpp
 +++ b/unittests/APITests/CodeMap.cpp
-@@ -197,3 +197,47 @@ TEST_CASE("CodeMap - code write records") {
+@@ -9,6 +9,7 @@
+ #include <fstream>
+ #include <iterator>
+ #include <string>
++#include <string_view>
+ #include <unistd.h>
+ #include <vector>
+ 
+@@ -200,3 +201,101 @@ TEST_CASE("CodeMap - code write records") {
    REQUIRE(Parsed.contains(MainFileId));
    CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000});
  }
@@ -395,6 +407,60 @@ index 96ad07c..a0d8f22 100644
 +  CHECK(OnBytes[First + 36 + 32] == CodeMap::EntryFlags::FromNativeCode);
 +
 +  const auto Parsed = On.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x1abc});
++}
++
++namespace {
++std::vector<uint8_t> FromHex(std::string_view Hex) {
++  std::vector<uint8_t> Bytes;
++  for (size_t i = 0; i + 1 < Hex.size(); i += 2) {
++    Bytes.push_back(static_cast<uint8_t>(std::stoul(std::string {Hex.substr(i, 2)}, nullptr, 16)));
++  }
++  return Bytes;
++}
++} // namespace
++
++// Shared test vectors: other readers of code maps check the same bytes.
++TEST_CASE("CodeMap - extension record test vectors") {
++  const auto Kind2 = FromHex("ffffffffffffffffdcffffff02010000100000008877665544332211bc1a000001000000");
++  const auto Kind3 = FromHex("ffffffffffffffffdcffffff030100001000000088776655443322110030000008000000");
++  const auto Kind9 = FromHex("ffffffffffffffffdcffffff090100001c0000000102030405060708090a0b0c0d0e0f10111213140000000000000000");
++  // Main executable, library load, two entries, then the three records above.
++  const auto Map = FromHex("ffffffffffffffffefffffff8877665544332211"
++                           "ffffffffffffffffffffffff8877665544332211433a5c67616d655c67616d652e65786500000000"
++                           "8877665544332211001000008877665544332211bc1a0000"
++                           "ffffffffffffffffdcffffff02010000100000008877665544332211bc1a000001000000"
++                           "ffffffffffffffffdcffffff030100001000000088776655443322110030000008000000"
++                           "ffffffffffffffffdcffffff090100001c0000000102030405060708090a0b0c0d0e0f10111213140000000000000000");
++
++  TempFileOpener Opener;
++  TestImage Image;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::EntryFlags::Kind) | CodeMap::Extension::KindBit(CodeMap::CodeWrite::Kind) |
++                            CodeMap::Extension::KindBit(9));
++    Writer.AppendSetMainExecutable(Image.File, true);
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    Writer.AppendBlock(Image.Section, MainBase + 0x1abc);
++    Writer.AppendEntryFlags(Image.Section, MainBase + 0x1abc, CodeMap::EntryFlags::ContextRestore);
++    Writer.AppendCodeWrite(Image.Section, MainBase + 0x3456, CodeMap::CodeWrite::RecompiledWithChangedBytes);
++    uint8_t Payload[20];
++    for (size_t i = 0; i < sizeof(Payload); ++i) {
++      Payload[i] = static_cast<uint8_t>(i + 1);
++    }
++    Writer.AppendExtension(9, 1, std::as_bytes(std::span {Payload}));
++  }
++  const auto Bytes = Opener.Read();
++  REQUIRE(Map.size() == 204);
++  CHECK(Bytes == Map);
++
++  const size_t Records = 20 + 40 + 2 * 12;
++  CHECK(std::vector<uint8_t>(Bytes.begin() + Records, Bytes.begin() + Records + 36) == Kind2);
++  CHECK(std::vector<uint8_t>(Bytes.begin() + Records + 36, Bytes.begin() + Records + 72) == Kind3);
++  CHECK(std::vector<uint8_t>(Bytes.begin() + Records + 72, Bytes.end()) == Kind9);
++
++  const auto Parsed = Opener.Parse();
 +  REQUIRE(Parsed.contains(MainFileId));
 +  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x1abc});
 +}

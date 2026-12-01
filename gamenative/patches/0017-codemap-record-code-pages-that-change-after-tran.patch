@@ -5,12 +5,14 @@ Subject: [PATCH] CodeMap: record code pages that change after translation
 
 Adds extension record kind 3 (version 1), written when bit 2 (value 4) of
 CodeMapExtensions is set. The 16-byte payload is the file id (u64), the
-offset of a 4 KiB page from the start of the file mapping (u32), a reason
-(u8) and three zero bytes; the record is 36 bytes. A page and a reason are
-recorded once per process; a page can have one record for each reason.
+offset of a 4 KiB page from the start of the file mapping (u32), the
+reasons (u8, a bit set) and three zero bytes; the record is 36 bytes. A
+page and a reason are recorded once per process: each record has one
+reason bit, and a page can have one record for each reason. A reader can
+OR the reasons of the records of one page.
 
 A page is recorded only when it is in a mapped file and FEX holds
-translations of code on it at that time. Reasons:
+translations of code on it at that time. Reasons (bit = 1 << (n - 1)):
 1 a write to the page faulted because FEX had write-protected it to
   detect changes to translated code;
 2 the guest made the page writable;
@@ -36,11 +38,11 @@ With the option off nothing is recorded and no hash is kept.
  Source/Windows/ARM64EC/Module.cpp             |  6 ++
  Source/Windows/Common/InvalidationTracker.cpp |  5 ++
  Source/Windows/WOW64/Module.cpp               |  3 +
- unittests/APITests/CodeMap.cpp                | 39 ++++++++++
- 10 files changed, 210 insertions(+)
+ unittests/APITests/CodeMap.cpp                | 42 +++++++++++
+ 10 files changed, 213 insertions(+)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index b963ca0..5368a55 100644
+index b963ca0..e12ea7d 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -18,6 +18,7 @@
@@ -80,7 +82,7 @@ index b963ca0..5368a55 100644
 +                           const ExecutableFileSectionInfo* Section = nullptr);
 +  void CheckRecompiledCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const ExecutableFileSectionInfo& Region);
 +  std::mutex CodeWritesMutex;
-+  // Page | Reason for each page that was recorded.
++  // Page | Reason (one bit, below the page size) for each page and reason that was recorded.
 +  fextl::unordered_set<uint64_t> CodeWritePages;
 +  // Hash of the guest bytes of the last translation of each entry in a file.
 +  fextl::unordered_map<uint64_t, uint64_t> CodeHashes;
@@ -232,7 +234,7 @@ index 8a2d8d8..6f091bc 100644
      auto lk = AcquireWriteLock();
  
 diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
-index c0f0365..9e6f411 100644
+index c0f0365..b4c0fc6 100644
 --- a/FEXCore/include/FEXCore/Core/CodeCache.h
 +++ b/FEXCore/include/FEXCore/Core/CodeCache.h
 @@ -146,6 +146,36 @@ struct CodeMap {
@@ -241,30 +243,30 @@ index c0f0365..9e6f411 100644
  
 +  // Extension kind 3: a page of guest code in a file that was written, or was about to be written, while FEX held
 +  // translations of code on it, or that held other code when FEX translated it again. Recorded once per page and
-+  // reason.
++  // reason. Reasons is a bit set: each record has one bit, and a reader can OR the records of one page.
 +  struct FEX_PACKED CodeWrite {
 +    static constexpr uint8_t Kind = 3;
 +    static constexpr uint8_t Version = 1;
 +
 +    enum Reasons : uint8_t {
 +      // A write to the page faulted because FEX had write-protected it to detect changes to translated code.
-+      WriteFault = 1,
++      WriteFault = 1U << 0,
 +      // The guest made the page writable.
-+      ProtectionChange = 2,
++      ProtectionChange = 1U << 1,
 +      // The guest flushed the instruction cache for the page.
-+      InstructionCacheFlush = 3,
++      InstructionCacheFlush = 1U << 2,
 +      // An entry on the page was translated again and the guest bytes of the new translation differ from those of
 +      // the earlier one. The translation still held code when this was found out; the record covers every page of
 +      // that translation.
-+      RecompiledWithChangedBytes = 4,
++      RecompiledWithChangedBytes = 1U << 3,
 +      // Another process reported that it wrote to the page.
-+      CrossProcessWrite = 5,
++      CrossProcessWrite = 1U << 4,
 +    };
 +
 +    CodeMapFileId FileId;
 +    // Offset of the page from the start of the file mapping.
 +    uint32_t PageOffset;
-+    uint8_t Reason;
++    uint8_t Reasons;
 +    uint8_t Reserved[3]; // 0
 +  };
 +  static_assert(sizeof(CodeWrite) == 16);
@@ -283,7 +285,7 @@ index c0f0365..9e6f411 100644
    void Flush(size_t Offset);
  
 diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
-index 19f9ce3..b01a669 100644
+index 19f9ce3..d8f7751 100644
 --- a/FEXCore/include/FEXCore/Core/Context.h
 +++ b/FEXCore/include/FEXCore/Core/Context.h
 @@ -145,6 +145,10 @@ public:
@@ -291,7 +293,7 @@ index 19f9ce3..b01a669 100644
    // Commits buffered code map data when the process ends; the code map stays open. See CodeMapWriter::FlushAtExit.
    virtual void FlushCodeMapAtExit(bool MayBlock) = 0;
 +  // Records in the code map (extension kind 3) each page in the range that holds translated code of a file.
-+  // Call it before the range is invalidated. Reason is a CodeMap::CodeWrite::Reasons value.
++  // Call it before the range is invalidated. Reason is one CodeMap::CodeWrite::Reasons bit.
 +  FEX_DEFAULT_VISIBILITY virtual void
 +  RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) = 0;
  
@@ -376,10 +378,10 @@ index a24d0c4..0937fc1 100644
  }
  
 diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
-index 7ee39a1..96ad07c 100644
+index 7ee39a1..7a01b8e 100644
 --- a/unittests/APITests/CodeMap.cpp
 +++ b/unittests/APITests/CodeMap.cpp
-@@ -158,3 +158,42 @@ TEST_CASE("CodeMap - flush at exit writes the partial buffer") {
+@@ -158,3 +158,45 @@ TEST_CASE("CodeMap - flush at exit writes the partial buffer") {
    REQUIRE(Parsed.contains(MainFileId));
    CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x2000});
  }
@@ -411,12 +413,15 @@ index 7ee39a1..96ad07c 100644
 +    3,    1,    0,    0,    16,   0,    0,    0,                            // kind 3, version 1, payload 16 bytes
 +    0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,                         // file id
 +    0x00, 0x20, 0x00, 0x00,                                                 // page offset 0x2000
-+    1,    0,    0,    0,                                                    // reason: write fault
++    0x01, 0,    0,    0,                                                    // reasons: bit 0, write fault
 +  };
 +  CHECK(memcmp(OnBytes.data() + PlainBytes.size(), Expected, sizeof(Expected)) == 0);
-+  CHECK(OnBytes[PlainBytes.size() + 36 + 28] == 0x00);
-+  CHECK(OnBytes[PlainBytes.size() + 36 + 29] == 0x30);
-+  CHECK(OnBytes[PlainBytes.size() + 36 + 32] == CodeMap::CodeWrite::RecompiledWithChangedBytes);
++  // Test vector "kind 3": page 0x3000, reasons bit 3 (translated again with changed bytes).
++  const uint8_t Kind3Vector[36] = {
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xdc, 0xff, 0xff, 0xff, 0x03, 0x01, 0x00, 0x00, 0x10, 0x00,
++    0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x30, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++  };
++  CHECK(memcmp(OnBytes.data() + PlainBytes.size() + 36, Kind3Vector, sizeof(Kind3Vector)) == 0);
 +
 +  const auto Parsed = On.Parse();
 +  REQUIRE(Parsed.contains(MainFileId));
