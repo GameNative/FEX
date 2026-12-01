@@ -9,10 +9,14 @@ A patch that no longer applies fails the `source` job and names itself in the lo
 the signal to rebase it or drop it. A patch is dropped when upstream merges the fix.
 
 Version name: branch and PR builds are `<upstream release>-gn<SERIES_VERSION>-<branch sha>` with
-versionCode 0, for example `2610-gn1-ab12cd3`. A `gn-<n>` tag builds a release: versionName
-`<upstream release>-gn` with versionCode `SERIES_VERSION`, so the manifest id reads `2610-gn-4` and
-a later series installs next to it. Bump `SERIES_VERSION` when the series changes and tag the
-merged commit `gn-<SERIES_VERSION>` to release it.
+versionCode 0, for example `2611.1-gn10-ab12cd3`. A `gn-<n>` tag builds a release: versionName
+`<upstream release line>-gn` with versionCode `SERIES_VERSION`. The line drops the point release
+(`FEX-2611.1` gives `2611-gn`), so the manifest id reads `2611-gn-10` and a later series installs
+next to it. The release asset `FEXCore-<versionName>-<versionCode>.wcp` is the file to host as is;
+its sha256 is in the job log and in the release notes. The job fails when `<n>` differs from
+`SERIES_VERSION`. Bump `SERIES_VERSION` when the series changes and tag the merged commit
+`gn-<SERIES_VERSION>` to release it. A tag build applies the series on the newest upstream
+`FEX-*` tag at that time.
 
 ## Series
 
