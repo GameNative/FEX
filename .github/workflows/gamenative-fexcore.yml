@@ -45,7 +45,10 @@ jobs:
         git clone --quiet --no-checkout https://github.com/FEX-Emu/FEX.git fex
         cd fex
         ref="$INPUT_REF"
-        if [ -z "$ref" ]; then
+        if [[ "$GITHUB_REF" == refs/tags/gn-* ]]; then
+          # A release builds the upstream release the series is made for.
+          ref=$(tr -d '[:space:]' < ../gn/gamenative/UPSTREAM)
+        elif [ -z "$ref" ]; then
           ref=$(git tag --list 'FEX-*' --sort=-v:refname | head -n1)
         fi
         sha=$(git rev-parse --verify "$ref^{commit}")

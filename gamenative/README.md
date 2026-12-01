@@ -15,8 +15,8 @@ versionCode 0, for example `2611.1-gn10-ab12cd3`. A `gn-<n>` tag builds a releas
 next to it. The release asset `FEXCore-<versionName>-<versionCode>.wcp` is the file to host as is;
 its sha256 is in the job log and in the release notes. The job fails when `<n>` differs from
 `SERIES_VERSION`. Bump `SERIES_VERSION` when the series changes and tag the merged commit
-`gn-<SERIES_VERSION>` to release it. A tag build applies the series on the newest upstream
-`FEX-*` tag at that time.
+`gn-<SERIES_VERSION>` to release it. A tag build applies the series on the upstream release named
+in `UPSTREAM`; PR, branch and manual builds use the newest `FEX-*` tag (or the `upstream_ref` input).
 
 ## Series
 
@@ -58,7 +58,7 @@ NoExec retry hooks upstream's synchronous handler as well as the host exception 
 Dropped at FEX-2611 because upstream merged them: the `NtDllRedirectionLUTSize` 32-bit load
 (FEX-Emu/FEX#6021) and the kept-guest-loads IR change (FEX-Emu/FEX#6069).
 
-Applies on `FEX-2611`.
+Applies on `FEX-2611.1` (`UPSTREAM`).
 
 ## When upstream changes
 
@@ -72,8 +72,8 @@ To move the series:
 It clones upstream at that ref, applies the series with a 3-way merge, and rewrites `patches/`
 and `series` from the result. On a conflict it leaves the checkout in place and prints the
 next commands: fix the file, `git am --continue` (or `git am --skip` when upstream already has
-the fix), then `rebase.sh --regen <checkout>`. Afterwards update the table above and bump
-`SERIES_VERSION`. The patch headers (author, subject, body, upstream links) survive the rewrite.
+the fix), then `rebase.sh --regen <checkout>`. Afterwards update the table above, write the new
+ref to `UPSTREAM` and bump `SERIES_VERSION`. The patch headers (author, subject, body, upstream links) survive the rewrite.
 
 ## Adding a patch
 
