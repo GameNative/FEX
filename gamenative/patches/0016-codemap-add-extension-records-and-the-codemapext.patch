@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 1 Dec 2026 18:04:12 +0530
+Subject: [PATCH] CodeMap: add extension records and the CodeMapExtensions
+ option
+
+Adds one new code map record that a reader can skip without knowing its
+contents. The record starts with the reserved entry with offset
+0xffffffdc, then an 8-byte header: kind (u8), version (u8), 0 (u16) and
+the payload length in bytes (u32). The payload follows. The record is
+zero-padded so that its total size is a multiple of the 12-byte entry
+size; the payload length includes that padding.
+
+CodeMapExtensions is a bit mask of the kinds to write: bit (kind - 1)
+enables a kind. The default is 0: no extension record is written and the
+code map is byte-identical to a map written without this change. Later
+patches add the kinds.
+
+ParseCodeMap skips extension records by their length. An APITests test
+writes code maps with and without extension records through
+CodeMapWriter and parses them back.
+---
+ .../Source/Interface/Config/Config.json.in    |  10 ++
+ FEXCore/Source/Interface/Context/Context.h    |   4 +
+ FEXCore/Source/Interface/Core/CodeCache.cpp   |  32 ++++
+ FEXCore/include/FEXCore/Core/CodeCache.h      |  39 +++++
+ unittests/APITests/CMakeLists.txt             |   1 +
+ unittests/APITests/CodeMap.cpp                | 160 ++++++++++++++++++
+ 6 files changed, 246 insertions(+)
+ create mode 100644 unittests/APITests/CodeMap.cpp
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 2ef0836..b10e3bd 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -45,6 +45,16 @@
+           "One eighth of this during the first two minutes. 0 disables it"
+         ]
+       },
++      "CodeMapExtensions": {
++        "Type": "uint32",
++        "Default": "0",
++        "AffectsCodeGen": "false",
++        "Desc": [
++          "Kinds of extension records to write in code maps, as a bit mask: bit (kind - 1) enables a kind",
++          "2: entries after a context restore or from native code; 4: code pages written after translation",
++          "0 writes none, and the code map is the same as without this option"
++        ]
++      },
+       "EnableLazyCodeCachingWIP": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index bf623bf..b963ca0 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -219,6 +219,9 @@ public:
+   }
+ 
+   void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter> Writer) override {
++    if (Writer) {
++      Writer->SetExtensionMask(Config.CodeMapExtensions);
++    }
+     CodeMapWriter = std::move(Writer);
+   }
+ 
+@@ -368,6 +371,7 @@ public:
+     FEX_CONFIG_OPT(Multiblock, MULTIBLOCK);
+     FEX_CONFIG_OPT(CodeMapIndirectBranches, CODEMAPINDIRECTBRANCHES);
+     FEX_CONFIG_OPT(CodeMapIndirectResampleMS, CODEMAPINDIRECTRESAMPLEMS);
++    FEX_CONFIG_OPT(CodeMapExtensions, CODEMAPEXTENSIONS);
+     FEX_CONFIG_OPT(SingleStepConfig, SINGLESTEP);
+     FEX_CONFIG_OPT(GdbServer, GDBSERVER);
+     FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index a0f2cfc..0e9f2ca 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -127,6 +127,17 @@ fextl::map<CodeMapFileId, CodeMap::ParsedContents> CodeMap::ParseCodeMap(std::if
+       if (!File) {
+         break;
+       }
++    } else if (Entry.FileId == Extension::Marker.FileId && Entry.BlockOffset == Extension::Marker.BlockOffset) {
++      // No extension kind adds blocks: skip the record by its length.
++      Extension::Header Header;
++      File.read(reinterpret_cast<char*>(&Header), sizeof(Header));
++      if (!File) {
++        break;
++      }
++      File.ignore(Header.PayloadBytes);
++      if (!File) {
++        break;
++      }
+     } else {
+       if (!Ret.contains(Entry.FileId)) {
+         if (Entry.FileId == 0xffff'ffff'ffff'ffff) {
+@@ -281,6 +292,27 @@ void CodeMapWriter::AppendIndirectBranch(const FEXCore::ExecutableFileSectionInf
+   AppendData(std::span {reinterpret_cast<const std::byte*>(&Data), sizeof(Data)});
+ }
+ 
++void CodeMapWriter::AppendExtension(uint8_t Kind, uint8_t Version, std::span<const std::byte> Payload) {
++  if (!IsExtensionEnabled(Kind)) {
++    return;
++  }
++
++  const auto PayloadBytes = CodeMap::Extension::PaddedPayloadBytes(Payload.size_bytes());
++  const auto TotalSize = sizeof(CodeMap::Extension::Marker) + sizeof(CodeMap::Extension::Header) + PayloadBytes;
++  // The buffer is flushed as a whole, so one record must fit in it.
++  if (TotalSize > Buffer.size()) {
++    return;
++  }
++
++  const CodeMap::Extension::Header Header {Kind, Version, 0, PayloadBytes};
++  const auto Data = reinterpret_cast<char*>(alloca(TotalSize));
++  auto WritePtr = std::copy_n(reinterpret_cast<const char*>(&CodeMap::Extension::Marker), sizeof(CodeMap::Extension::Marker), Data);
++  WritePtr = std::copy_n(reinterpret_cast<const char*>(&Header), sizeof(Header), WritePtr);
++  WritePtr = std::copy_n(reinterpret_cast<const char*>(Payload.data()), Payload.size_bytes(), WritePtr);
++  std::fill(WritePtr, Data + TotalSize, 0);
++  AppendData(std::as_bytes(std::span {Data, TotalSize}));
++}
++
+ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
+   // See CodeMap::ExternalLibraryInfo
+   auto ExternalFileId = FileInfo.FileId;
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index a59cdb5..c0f0365 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -120,6 +120,32 @@ struct CodeMap {
+   };
+   static_assert(sizeof(IndirectBranch) == 36);
+ 
++  // Extension record. The marker entry is followed by a Header and then by PayloadBytes bytes. The record is padded
++  // with zero bytes so that its total size is a multiple of sizeof(Entry); PayloadBytes includes that padding. A
++  // reader skips a kind or a version that it does not know by PayloadBytes. Each kind is written only when its bit
++  // (1 << (Kind - 1)) is set in the CodeMapExtensions option.
++  struct FEX_PACKED Extension {
++    static constexpr Entry Marker = {0xffff'ffff'ffff'ffff, 0xffff'ffdc};
++
++    struct FEX_PACKED Header {
++      uint8_t Kind;
++      uint8_t Version;
++      uint16_t Reserved; // 0
++      uint32_t PayloadBytes;
++    };
++    static_assert(sizeof(Header) == 8);
++
++    static constexpr uint32_t KindBit(uint8_t Kind) {
++      return Kind == 0 || Kind > 32 ? 0 : 1U << (Kind - 1);
++    }
++
++    // Size of the payload with padding, for a record with UnpaddedBytes of payload.
++    static constexpr uint32_t PaddedPayloadBytes(uint32_t UnpaddedBytes) {
++      constexpr uint32_t Fixed = sizeof(Entry) + sizeof(Header);
++      return (Fixed + UnpaddedBytes + sizeof(Entry) - 1) / sizeof(Entry) * sizeof(Entry) - Fixed;
++    }
++  };
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -170,6 +196,17 @@ public:
+   void AppendIndirectBranch(const FEXCore::ExecutableFileSectionInfo& Site, uint64_t SiteRIP,
+                             const FEXCore::ExecutableFileSectionInfo& Target, uint64_t TargetRIP);
+ 
++  // Kinds of extension records to write, as a mask of CodeMap::Extension::KindBit values. 0 (the default) writes none.
++  void SetExtensionMask(uint32_t Mask) {
++    ExtensionMask = Mask;
++  }
++  bool IsExtensionEnabled(uint8_t Kind) const {
++    return (ExtensionMask & CodeMap::Extension::KindBit(Kind)) != 0;
++  }
++
++  // Appends an extension record (see CodeMap::Extension). Does nothing if the kind is not enabled.
++  void AppendExtension(uint8_t Kind, uint8_t Version, std::span<const std::byte> Payload);
++
+   // Thread-safely commit any pending data to disk
+   void Flush(size_t Offset);
+ 
+@@ -195,6 +232,8 @@ private:
+   fextl::vector<std::byte> Buffer;
+   std::atomic<size_t> BufferOffset {0};
+ 
++  uint32_t ExtensionMask {};
++
+   // Set by FlushAtExit: every append commits its data at once.
+   std::atomic<bool> WriteThrough {false};
+ 
+diff --git a/unittests/APITests/CMakeLists.txt b/unittests/APITests/CMakeLists.txt
+index db3ccf1..efe8f38 100644
+--- a/unittests/APITests/CMakeLists.txt
++++ b/unittests/APITests/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(TESTS
+   Allocator
+   ArgumentParser
++  CodeMap
+   ExtendedVolatileMetadata
+   fextl_function
+   FileMappingBaseAddress
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+new file mode 100644
+index 0000000..7ee39a1
+--- /dev/null
++++ b/unittests/APITests/CodeMap.cpp
+@@ -0,0 +1,160 @@
++// SPDX-License-Identifier: MIT
++#include <catch2/catch_all.hpp>
++
++#include <FEXCore/Core/CodeCache.h>
++
++#include <cstdio>
++#include <cstring>
++#include <fcntl.h>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++using FEXCore::CodeMap;
++
++// Opens a new temporary file for each writer and keeps its path.
++struct TempFileOpener final : FEXCore::CodeMapOpener {
++  std::string Path;
++
++  int OpenCodeMapFile() override {
++    char Template[] = "/tmp/fex-codemap-test-XXXXXX";
++    int FD = mkstemp(Template);
++    if (FD != -1) {
++      Path = Template;
++    }
++    return FD;
++  }
++
++  ~TempFileOpener() override {
++    if (!Path.empty()) {
++      unlink(Path.c_str());
++    }
++  }
++
++  std::vector<uint8_t> Read() const {
++    std::ifstream File(Path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(File), std::istreambuf_iterator<char>()};
++  }
++
++  fextl::map<FEXCore::CodeMapFileId, CodeMap::ParsedContents> Parse() const {
++    std::ifstream File(Path, std::ios::binary);
++    return CodeMap::ParseCodeMap(File);
++  }
++};
++
++constexpr uint64_t MainFileId = 0x1122334455667788ULL;
++constexpr uintptr_t MainBase = 0x140000000ULL;
++
++struct TestImage {
++  FEXCore::ExecutableFileInfo File;
++  FEXCore::ExecutableFileSectionInfo Section;
++
++  TestImage()
++    : Section {File, MainBase, MainBase + 0x1000, MainBase + 0x10000} {
++    File.FileId = MainFileId;
++    File.Filename = "C:\\game\\game.exe";
++  }
++};
++
++// Writes the same sequence of blocks and extension records to a new code map.
++std::vector<uint8_t> WriteMap(TempFileOpener& Opener, uint32_t Mask, bool WithExtensions) {
++  TestImage Image;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(Mask);
++    Writer.AppendSetMainExecutable(Image.File, true);
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    if (WithExtensions) {
++      const uint8_t Payload[5] = {1, 2, 3, 4, 5};
++      Writer.AppendExtension(7, 1, std::as_bytes(std::span {Payload}));
++      Writer.AppendExtension(32, 1, {});
++    }
++    Writer.AppendBlock(Image.Section, MainBase + 0x1234);
++  }
++  return Opener.Read();
++}
++} // namespace
++
++TEST_CASE("CodeMap - extension header layout") {
++  CHECK(sizeof(CodeMap::Extension::Header) == 8);
++  CHECK(CodeMap::Extension::KindBit(0) == 0);
++  CHECK(CodeMap::Extension::KindBit(1) == 1);
++  CHECK(CodeMap::Extension::KindBit(3) == 4);
++  CHECK(CodeMap::Extension::KindBit(33) == 0);
++  // Marker (12) + header (8) + payload is padded to a multiple of 12.
++  CHECK(CodeMap::Extension::PaddedPayloadBytes(0) == 4);
++  CHECK(CodeMap::Extension::PaddedPayloadBytes(4) == 4);
++  CHECK(CodeMap::Extension::PaddedPayloadBytes(5) == 16);
++  CHECK(CodeMap::Extension::PaddedPayloadBytes(16) == 16);
++  CHECK(CodeMap::Extension::PaddedPayloadBytes(17) == 28);
++}
++
++TEST_CASE("CodeMap - option off writes the same bytes") {
++  TempFileOpener Plain, Off;
++  const auto PlainBytes = WriteMap(Plain, 0, false);
++  const auto OffBytes = WriteMap(Off, 0, true);
++  REQUIRE(!PlainBytes.empty());
++  CHECK(PlainBytes == OffBytes);
++
++  // A kind that is not in the mask is not written either.
++  TempFileOpener OtherKind;
++  CHECK(WriteMap(OtherKind, CodeMap::Extension::KindBit(2), true) == PlainBytes);
++}
++
++TEST_CASE("CodeMap - extension records are padded and skipped by the parser") {
++  TempFileOpener Plain, On;
++  const auto PlainBytes = WriteMap(Plain, 0, false);
++  const auto OnBytes = WriteMap(On, CodeMap::Extension::KindBit(7) | CodeMap::Extension::KindBit(32), true);
++
++  // Two records: 12 + 8 + 16 (5 bytes and padding), and 12 + 8 + 4 (padding only).
++  REQUIRE(OnBytes.size() == PlainBytes.size() + 36 + 24);
++
++  // Records come after the main executable (20), the library load and the first block (12).
++  const size_t LibraryBytes = (12 + 8 + strlen("C:\\game\\game.exe") + 1 + 3) / 4 * 4;
++  const size_t First = 20 + LibraryBytes + 12;
++  const uint8_t Expected[36] = {
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xdc, 0xff, 0xff, 0xff, // marker
++    7,    1,    0,    0,    16,   0,    0,    0,                            // kind, version, reserved, payload bytes
++    1,    2,    3,    4,    5,    0,    0,    0,    0,    0,    0,    0,    0, 0, 0, 0,
++  };
++  REQUIRE(OnBytes.size() >= First + sizeof(Expected));
++  CHECK(memcmp(OnBytes.data() + First, Expected, sizeof(Expected)) == 0);
++  CHECK(OnBytes[First + 36 + 12] == 32);
++  CHECK(OnBytes[First + 36 + 16] == 4);
++
++  // Without the records the bytes are those of the plain map.
++  std::vector<uint8_t> Stripped(OnBytes.begin(), OnBytes.begin() + First);
++  Stripped.insert(Stripped.end(), OnBytes.begin() + First + 60, OnBytes.end());
++  CHECK(Stripped == PlainBytes);
++
++  const auto Parsed = On.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).ExecutableBitness == 64);
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x1234});
++}
++
++TEST_CASE("CodeMap - flush at exit writes the partial buffer") {
++  TempFileOpener Opener;
++  TestImage Image;
++  FEXCore::CodeMapWriter Writer(Opener, true);
++  Writer.AppendSetMainExecutable(Image.File, true);
++  Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++  CHECK(Opener.Read().empty());
++
++  Writer.FlushAtExit(true);
++  const auto AfterExit = Opener.Read();
++  CHECK(!AfterExit.empty());
++
++  // Later appends are written at once, also through the non-blocking flush.
++  Writer.AppendBlock(Image.Section, MainBase + 0x2000);
++  CHECK(Opener.Read().size() == AfterExit.size() + 12);
++  Writer.FlushAtExit(false);
++  CHECK(Opener.Read().size() == AfterExit.size() + 12);
++
++  const auto Parsed = Opener.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x2000});
++}

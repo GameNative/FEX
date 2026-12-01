@@ -9,10 +9,14 @@ A patch that no longer applies fails the `source` job and names itself in the lo
 the signal to rebase it or drop it. A patch is dropped when upstream merges the fix.
 
 Version name: branch and PR builds are `<upstream release>-gn<SERIES_VERSION>-<branch sha>` with
-versionCode 0, for example `2610-gn1-ab12cd3`. A `gn-<n>` tag builds a release: versionName
-`<upstream release>-gn` with versionCode `SERIES_VERSION`, so the manifest id reads `2610-gn-4` and
-a later series installs next to it. Bump `SERIES_VERSION` when the series changes and tag the
-merged commit `gn-<SERIES_VERSION>` to release it.
+versionCode 0, for example `2611.1-gn10-ab12cd3`. A `gn-<n>` tag builds a release: versionName
+`<upstream release line>-gn` with versionCode `SERIES_VERSION`. The line drops the point release
+(`FEX-2611.1` gives `2611-gn`), so the manifest id reads `2611-gn-10` and a later series installs
+next to it. The release asset `FEXCore-<versionName>-<versionCode>.wcp` is the file to host as is;
+its sha256 is in the job log and in the release notes. The job fails when `<n>` differs from
+`SERIES_VERSION`. Bump `SERIES_VERSION` when the series changes and tag the merged commit
+`gn-<SERIES_VERSION>` to release it. A tag build applies the series on the upstream release named
+in `UPSTREAM`; PR, branch and manual builds use the newest `FEX-*` tag (or the `upstream_ref` input).
 
 ## Series
 
@@ -35,6 +39,10 @@ behaviour that is not a plain correctness fix is behind an env var.
 | 0012 windows-log-the-code-cache-load-phases-and-pre-thread-exceptions | GameNative | INFO lines for each phase of an offline cache load (map, copy, relocate, register, finalize, enable), visible with `FEX_SILENTLOG=0` | GameNative only |
 | 0013 windows-honor-extendedvolatilemetadata-ranges-and-whole-module-entries | GameNative | Since FEX-2608 a block is relaxed only when a listed instruction lies in it, so `FEX_EXTENDEDVOLATILEMETADATA` ranges and whole-module entries did nothing. Option ranges now sit in their own list: a block entirely inside one runs without TSO for integer loads and stores (listed instructions and the Unity displacement accesses keep it); a block crossing a range edge keeps TSO; modules with only PE volatile metadata are unchanged (0005 holds). An entry keyed by image ID (`unityplayer.dll-<16 hex>`, the name hash XOR `SizeOfImage << 32 \| TimeDateStamp`) applies only to that build; another build is skipped with an INFO line. Opt-in through the env var only | GameNative only |
 | 0014 codemap-record-indirect-jump-and-call-targets | GameNative | Code maps also record the targets of indirect jumps and calls, as `{site, target}` records (reserved entry with offset `0xffffffdd`, then two 12-byte `{file id, offset}` entries; 36 bytes), so offline code caches can cover code that is only reached indirectly. A pair is taken when the target misses the thread's L1 lookup cache: the miss path stores the branch's guest RIP, the dispatcher checks a per-thread table of seen pairs and only a new pair calls into FEXCore. Returns are not recorded; the L1 hit path is unchanged. `FEX_CODEMAPINDIRECTRESAMPLEMS` (default 500, 0 = off) drops a 4096-entry slice of each thread's L1 at that interval, an eighth of it in the first two minutes, so pairs whose target was already cached are seen too. `ParseCodeMap` skips the record. Env gate: `FEX_CODEMAPINDIRECTBRANCHES=1` opts in | GameNative only |
+| 0015 codemap-flush-the-code-map-when-the-process-ends | GameNative | On Windows the code map writer only wrote its 4 KiB buffer when it was full, so the last part of every map was lost. `ProcessTerm` (ARM64EC) and `BTCpuProcessTerm` (WoW64) now write it when the process ends itself: before the other threads are terminated (waits for the writer lock) and after (only tries the lock). After that each append is written at once, so code compiled during DLL detach is kept. A process terminated by another process still loses the last buffer. Map format unchanged | GameNative only |
+| 0016 codemap-add-extension-records-and-the-codemapext | GameNative | Extension record for code maps: reserved entry with offset `0xffffffdc`, then kind (u8), version (u8), 0 (u16) and payload length (u32), then the payload, zero-padded to a multiple of the 12-byte entry size (the length includes the padding), so a reader can skip a kind it does not know. `FEX_CODEMAPEXTENSIONS` is a bit mask of the kinds to write (bit kind - 1); default 0 writes none and the map is byte-identical to gn-9. `ParseCodeMap` skips the record. APITests `CodeMap` test (not built by CI, which sets `BUILD_TESTING=False`) | GameNative only |
+| 0017 codemap-record-code-pages-that-change-after-tran | GameNative | Extension kind 3 (36 bytes): file id, page offset and reasons (u8 bit set) for a 4 KiB page of a mapped file that held translated code when it was write-faulted (bit 0), made writable (bit 1), flushed from the instruction cache (bit 2) or written by another process (bit 4), or when an entry on it was translated again from different guest bytes (bit 3; FEX keeps a 64-bit hash of the guest bytes per translated entry in a file, at most 1M). Once per page and reason: each record has one bit. Env gate: `FEX_CODEMAPEXTENSIONS` bit 2 (value 4) | GameNative only |
+| 0018 codemap-record-entries-after-a-context-restore-o | GameNative | Extension kind 2 (36 bytes): file id, entry offset and a flag, once per entry and flag. Bit 0: execution continued at the entry after the thread's context was replaced (ARM64EC `SyncThreadContext` with a new non-native RIP; WoW64 syscall after which RIP is not the return address). Bit 1 (ARM64EC): native code called or returned to the entry; the JIT entry from native code marks the indirect branch site field, and the dispatcher check from 0014 records it (with 0014 off only that check is emitted). Env gate: `FEX_CODEMAPEXTENSIONS` bit 1 (value 2) | GameNative only |
 
 Left out of 0002 on purpose: tarikbc 0002 (hides the emulator from the guest), 0007 (rewrites
 ntdll export bytes to pass one game's hook check), 0008 (debug tool), 0010 (obsolete on Proton
@@ -50,7 +58,7 @@ NoExec retry hooks upstream's synchronous handler as well as the host exception 
 Dropped at FEX-2611 because upstream merged them: the `NtDllRedirectionLUTSize` 32-bit load
 (FEX-Emu/FEX#6021) and the kept-guest-loads IR change (FEX-Emu/FEX#6069).
 
-Applies on `FEX-2611`.
+Applies on `FEX-2611.1` (`UPSTREAM`).
 
 ## When upstream changes
 
@@ -64,8 +72,8 @@ To move the series:
 It clones upstream at that ref, applies the series with a 3-way merge, and rewrites `patches/`
 and `series` from the result. On a conflict it leaves the checkout in place and prints the
 next commands: fix the file, `git am --continue` (or `git am --skip` when upstream already has
-the fix), then `rebase.sh --regen <checkout>`. Afterwards update the table above and bump
-`SERIES_VERSION`. The patch headers (author, subject, body, upstream links) survive the rewrite.
+the fix), then `rebase.sh --regen <checkout>`. Afterwards update the table above, write the new
+ref to `UPSTREAM` and bump `SERIES_VERSION`. The patch headers (author, subject, body, upstream links) survive the rewrite.
 
 ## Adding a patch
 

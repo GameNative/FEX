@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 1 Dec 2026 18:04:12 +0530
+Subject: [PATCH] CodeMap: flush the code map when the process ends
+
+On Windows the code map writer only wrote its 4 KiB buffer when it was
+full, so the last part of every map was lost: up to about 340 entries per
+process, and the rare records with them.
+
+ProcessTerm (ARM64EC) and BTCpuProcessTerm (WoW64) now write the partly
+filled buffer. Both are called with a null handle when the process ends
+itself: once before the other threads are terminated, where the flush
+waits for the writer lock, and once after, where it only tries the lock
+because a terminated thread can hold it. After the first call each append
+writes its data at once, so code compiled during DLL detach is kept too.
+
+The flush does not close the map and does not change the map format.
+---
+ FEXCore/Source/Interface/Context/Context.h  |  6 ++++
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 32 +++++++++++++++++++++
+ FEXCore/include/FEXCore/Core/CodeCache.h    | 11 +++++++
+ FEXCore/include/FEXCore/Core/Context.h      |  2 ++
+ Source/Windows/ARM64EC/Module.cpp           |  8 +++++-
+ Source/Windows/WOW64/Module.cpp             |  8 +++++-
+ 6 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 23e165a..bf623bf 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -228,6 +228,12 @@ public:
+     }
+   }
+ 
++  void FlushCodeMapAtExit(bool MayBlock) override {
++    if (CodeMapWriter) {
++      CodeMapWriter->FlushAtExit(MayBlock);
++    }
++  }
++
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index d4c1dd9..a0f2cfc 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -195,6 +195,33 @@ void CodeMapWriter::Flush(size_t Offset, std::unique_lock<std::shared_mutex>&) {
+   BufferOffset = 0;
+ }
+ 
++void CodeMapWriter::FlushAtExit(bool MayBlock) {
++  WriteThrough.store(true, std::memory_order_relaxed);
++  if (MayBlock) {
++    std::unique_lock Lock {Mutex};
++    const auto Offset = BufferOffset.load();
++    if (CodeMapFD.value_or(-1) != -1 && Offset != 0 && Offset <= Buffer.size()) {
++      Flush(Offset, Lock);
++    }
++  } else {
++    TryFlushPending();
++  }
++}
++
++void CodeMapWriter::TryFlushPending() {
++  std::unique_lock Lock {Mutex, std::try_to_lock};
++  if (!Lock.owns_lock()) {
++    return;
++  }
++
++  // With the exclusive lock held, no append is between its offset reservation and its copy. An offset past the end
++  // of the buffer means that a thread found the buffer full and waits for this lock to flush it itself.
++  const auto Offset = BufferOffset.load();
++  if (CodeMapFD.value_or(-1) != -1 && Offset != 0 && Offset <= Buffer.size()) {
++    Flush(Offset, Lock);
++  }
++}
++
+ void CodeMapWriter::AppendBlock(const FEXCore::ExecutableFileSectionInfo& SectionInfo, uint64_t BlockEntry) {
+   if (!IsWriteEnabled(SectionInfo)) {
+     return;
+@@ -296,6 +323,11 @@ void CodeMapWriter::AppendData(std::span<const std::byte> Data) {
+   }
+ 
+   memcpy(&Buffer.at(Offset), Data.data(), Data.size_bytes());
++
++  if (WriteThrough.load(std::memory_order_relaxed)) [[unlikely]] {
++    Lock.unlock();
++    TryFlushPending();
++  }
+ }
+ 
+ } // namespace FEXCore
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index 391dfc7..a59cdb5 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -173,6 +173,11 @@ public:
+   // Thread-safely commit any pending data to disk
+   void Flush(size_t Offset);
+ 
++  // Commits the partly filled buffer when the process ends, and makes every later append commit its data at once.
++  // With MayBlock false, this never waits for the lock: a thread that was terminated while it held the lock cannot
++  // release it. In that case, or when another thread is about to flush a full buffer, nothing is written.
++  void FlushAtExit(bool MayBlock);
++
+ private:
+   void RegisterFile(const FEXCore::ExecutableFileInfo&);
+ 
+@@ -180,6 +185,9 @@ private:
+   // Call Flush() to commit the data to disk.
+   void AppendData(std::span<const std::byte> Data);
+ 
++  // Commits the buffer if no other thread holds the lock and no flush of a full buffer is pending.
++  void TryFlushPending();
++
+   // Commit given data range to disk
+   void Flush(size_t Offset, std::unique_lock<std::shared_mutex>&);
+ 
+@@ -187,6 +195,9 @@ private:
+   fextl::vector<std::byte> Buffer;
+   std::atomic<size_t> BufferOffset {0};
+ 
++  // Set by FlushAtExit: every append commits its data at once.
++  std::atomic<bool> WriteThrough {false};
++
+   fextl::set<CodeMapFileId> KnownFileIds;
+ 
+   // std::nullopt: We haven't requested a CodeMapFD yet
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 1784634..19f9ce3 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -143,6 +143,8 @@ public:
+   virtual AbstractCodeCache& GetCodeCache() = 0;
+   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;
+   virtual void FlushAndCloseCodeMap() = 0;
++  // Commits buffered code map data when the process ends; the code map stays open. See CodeMapWriter::FlushAtExit.
++  virtual void FlushCodeMapAtExit(bool MayBlock) = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index c6d9f65..86b382b 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1272,7 +1272,13 @@ NTSTATUS ProcessInit() {
+   return STATUS_SUCCESS;
+ }
+ 
+-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
++void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
++  // ntdll calls this with a null handle when the process ends itself: once before the other threads are terminated,
++  // and once after. The second call must not wait for a lock that a terminated thread can hold.
++  if (!Handle && CTX) {
++    CTX->FlushCodeMapAtExit(!After);
++  }
++}
+ 
+ class ScopedCallbackDisable {
+ private:
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 1c06828..a24d0c4 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -641,7 +641,13 @@ void BTCpuProcessInit() {
+   }
+ }
+ 
+-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
++void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
++  // wow64 calls this with a null handle when the process ends itself: once before the other threads are terminated,
++  // and once after. The second call must not wait for a lock that a terminated thread can hold.
++  if (!Handle && CTX) {
++    CTX->FlushCodeMapAtExit(!After);
++  }
++}
+ 
+ void BTCpuThreadInit() {
+   static constexpr size_t DefaultWow64CS {4};

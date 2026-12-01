@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 1 Dec 2026 18:04:12 +0530
+Subject: [PATCH] CodeMap: record code pages that change after translation
+
+Adds extension record kind 3 (version 1), written when bit 2 (value 4) of
+CodeMapExtensions is set. The 16-byte payload is the file id (u64), the
+offset of a 4 KiB page from the start of the file mapping (u32), the
+reasons (u8, a bit set) and three zero bytes; the record is 36 bytes. A
+page and a reason are recorded once per process: each record has one
+reason bit, and a page can have one record for each reason. A reader can
+OR the reasons of the records of one page.
+
+A page is recorded only when it is in a mapped file and FEX holds
+translations of code on it at that time. Reasons (bit = 1 << (n - 1)):
+1 a write to the page faulted because FEX had write-protected it to
+  detect changes to translated code;
+2 the guest made the page writable;
+3 the guest flushed the instruction cache for the page;
+4 an entry in a file was translated again and the guest bytes of the new
+  translation differ from those of the earlier one (the record covers
+  every page of the new translation; FEX keeps a 64-bit hash of the guest
+  bytes for each translated entry in a file, at most 1M entries);
+5 another process reported that it wrote to the page.
+Reasons 1, 2, 3 and 5 are recorded before the range is invalidated.
+Reason 4 is the only one that shows that code bytes changed and the code
+ran again; the others show a write or the intent to write, and a page
+that holds code and data can give them for data writes.
+
+With the option off nothing is recorded and no hash is kept.
+---
+ FEXCore/Source/Interface/Context/Context.h    | 17 +++++
+ FEXCore/Source/Interface/Core/CodeCache.cpp   | 16 ++++
+ FEXCore/Source/Interface/Core/Core.cpp        | 74 +++++++++++++++++++
+ FEXCore/Source/Interface/Core/LookupCache.h   | 13 ++++
+ FEXCore/include/FEXCore/Core/CodeCache.h      | 33 +++++++++
+ FEXCore/include/FEXCore/Core/Context.h        |  4 +
+ Source/Windows/ARM64EC/Module.cpp             |  6 ++
+ Source/Windows/Common/InvalidationTracker.cpp |  5 ++
+ Source/Windows/WOW64/Module.cpp               |  3 +
+ unittests/APITests/CodeMap.cpp                | 42 +++++++++++
+ 10 files changed, 213 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index b963ca0..e12ea7d 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -18,6 +18,7 @@
+ #include <FEXCore/fextl/set.h>
+ #include <FEXCore/fextl/string.h>
+ #include <FEXCore/fextl/unordered_map.h>
++#include <FEXCore/fextl/unordered_set.h>
+ #include <FEXCore/fextl/vector.h>
+ 
+ #include <atomic>
+@@ -222,6 +223,7 @@ public:
+     if (Writer) {
+       Writer->SetExtensionMask(Config.CodeMapExtensions);
+     }
++    RecordCodeWrites = Writer && Writer->IsExtensionEnabled(CodeMap::CodeWrite::Kind);
+     CodeMapWriter = std::move(Writer);
+   }
+ 
+@@ -231,6 +233,8 @@ public:
+     }
+   }
+ 
++  void RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) override;
++
+   void FlushCodeMapAtExit(bool MayBlock) override {
+     if (CodeMapWriter) {
+       CodeMapWriter->FlushAtExit(MayBlock);
+@@ -466,6 +470,19 @@ public:
+   fextl::set<std::pair<uint64_t, uint64_t>> IndirectBranchPairs;
+   uint64_t IndirectSampleStartMS {};
+ 
++  // Code map extension kind 3 (CodeMap::CodeWrite).
++  static constexpr size_t MaxCodeWritePages = 1 << 16;
++  static constexpr size_t MaxCodeHashes = 1 << 20;
++  bool RecordCodeWrites {};
++  void AppendCodeWritePage(FEXCore::Core::InternalThreadState* Thread, uint64_t Page, uint8_t Reason,
++                           const ExecutableFileSectionInfo* Section = nullptr);
++  void CheckRecompiledCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const ExecutableFileSectionInfo& Region);
++  std::mutex CodeWritesMutex;
++  // Page | Reason (one bit, below the page size) for each page and reason that was recorded.
++  fextl::unordered_set<uint64_t> CodeWritePages;
++  // Hash of the guest bytes of the last translation of each entry in a file.
++  fextl::unordered_map<uint64_t, uint64_t> CodeHashes;
++
+   FEXCore::JITSymbols Symbols;
+ 
+   FEXCore::Utils::PooledAllocatorVirtual OpDispatcherAllocator {"FEXMem_OpDispatcher"};
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 0e9f2ca..3f737ef 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -313,6 +313,22 @@ void CodeMapWriter::AppendExtension(uint8_t Kind, uint8_t Version, std::span<con
+   AppendData(std::as_bytes(std::span {Data, TotalSize}));
+ }
+ 
++void CodeMapWriter::AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo& Section, uint64_t Address, uint8_t Reason) {
++  if (!IsExtensionEnabled(CodeMap::CodeWrite::Kind) || !IsWriteEnabled(Section)) {
++    return;
++  }
++
++  const uint64_t Page = Address & ~static_cast<uint64_t>(0xfff);
++  if (Page < Section.FileStartVA || Page - Section.FileStartVA > std::numeric_limits<uint32_t>::max()) {
++    return;
++  }
++
++  RegisterFile(Section.FileInfo);
++
++  const CodeMap::CodeWrite Data {Section.FileInfo.FileId, static_cast<uint32_t>(Page - Section.FileStartVA), Reason, {}};
++  AppendExtension(CodeMap::CodeWrite::Kind, CodeMap::CodeWrite::Version, std::as_bytes(std::span {&Data, 1}));
++}
++
+ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
+   // See CodeMap::ExternalLibraryInfo
+   auto ExternalFileId = FileInfo.FileId;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index d5931ec..ae5c914 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -567,6 +567,76 @@ void ContextImpl::RecordIndirectBranch(FEXCore::Core::InternalThreadState* Threa
+   CodeMapWriter->AppendIndirectBranch(*SiteSection, Site, *TargetSection, Target);
+ }
+ 
++void ContextImpl::RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) {
++  if (!RecordCodeWrites || Length == 0) {
++    return;
++  }
++
++  fextl::vector<uint64_t> Pages;
++  {
++    std::scoped_lock lk {CodeBufferListLock};
++    for (auto& Weak : CodeBufferList) {
++      if (auto Strong = Weak.lock()) {
++        Strong->LookupCache->GetCodePages(Start, Length, Pages);
++      }
++    }
++  }
++  std::sort(Pages.begin(), Pages.end());
++  Pages.erase(std::unique(Pages.begin(), Pages.end()), Pages.end());
++
++  for (auto Page : Pages) {
++    AppendCodeWritePage(Thread, Page, Reason);
++  }
++}
++
++void ContextImpl::AppendCodeWritePage(FEXCore::Core::InternalThreadState* Thread, uint64_t Page, uint8_t Reason,
++                                      const ExecutableFileSectionInfo* Section) {
++  {
++    std::scoped_lock lk {CodeWritesMutex};
++    if (CodeWritePages.size() >= MaxCodeWritePages || !CodeWritePages.insert(Page | Reason).second) {
++      return;
++    }
++  }
++
++  if (Section) {
++    CodeMapWriter->AppendCodeWrite(*Section, Page, Reason);
++    return;
++  }
++
++  auto Found = SyscallHandler->LookupExecutableFileSection(Thread, Page);
++  if (Found && Found->FileStartVA != 0) {
++    CodeMapWriter->AppendCodeWrite(*Found, Page, Reason);
++  }
++}
++
++// Compares the guest bytes of a new translation of GuestRIP with those of the last one. Called right after the
++// compile, while the decoder still holds the decoded blocks.
++void ContextImpl::CheckRecompiledCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const ExecutableFileSectionInfo& Region) {
++  const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
++  const uint64_t Hash = HashDecodedBlocks(BlockInfo);
++
++  bool Changed = false;
++  {
++    std::scoped_lock lk {CodeWritesMutex};
++    if (auto It = CodeHashes.find(GuestRIP); It != CodeHashes.end()) {
++      Changed = It->second != Hash;
++      It->second = Hash;
++    } else if (CodeHashes.size() < MaxCodeHashes) {
++      CodeHashes.emplace(GuestRIP, Hash);
++    }
++  }
++
++  if (!Changed) {
++    return;
++  }
++
++  for (auto Page : BlockInfo->CodePages) {
++    if (Page + FEXCore::Utils::FEX_PAGE_SIZE > Region.BeginVA && Page < Region.EndVA) {
++      AppendCodeWritePage(Thread, Page, CodeMap::CodeWrite::RecompiledWithChangedBytes, &Region);
++    }
++  }
++}
++
+ void ContextImpl::ResampleIndirectBranches(FEXCore::Core::InternalThreadState* Thread) {
+   const uint64_t IntervalMS = Config.CodeMapIndirectResampleMS;
+   if (!IntervalMS) {
+@@ -1404,6 +1474,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+     }
++
++    if (RecordCodeWrites && CodeMapWriter && Region && Region->FileStartVA != 0 && !CodeCache.IsGeneratingCache) [[unlikely]] {
++      CheckRecompiledCode(Thread, GuestRIP, *Region);
++    }
+   }
+ 
+   // Disk Cache
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 8a2d8d8..6f091bc 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -125,6 +125,19 @@ struct GuestToHostMap {
+     return BlockList.erase(Address) != 0;
+   }
+ 
++  // Adds the start address of each page in the range that holds translated code.
++  void GetCodePages(uint64_t Start, uint64_t Length, fextl::vector<uint64_t>& Pages) {
++    auto lk = AcquireReadLock();
++
++    auto lower = CodePages.lower_bound(Start >> 12);
++    auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
++    for (auto it = lower; it != upper; it++) {
++      if (!it->second.empty()) {
++        Pages.push_back(it->first << 12);
++      }
++    }
++  }
++
+   void InvalidateRange(uint64_t Start, uint64_t Length) {
+     auto lk = AcquireWriteLock();
+ 
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index c0f0365..b4c0fc6 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -146,6 +146,36 @@ struct CodeMap {
+     }
+   };
+ 
++  // Extension kind 3: a page of guest code in a file that was written, or was about to be written, while FEX held
++  // translations of code on it, or that held other code when FEX translated it again. Recorded once per page and
++  // reason. Reasons is a bit set: each record has one bit, and a reader can OR the records of one page.
++  struct FEX_PACKED CodeWrite {
++    static constexpr uint8_t Kind = 3;
++    static constexpr uint8_t Version = 1;
++
++    enum Reasons : uint8_t {
++      // A write to the page faulted because FEX had write-protected it to detect changes to translated code.
++      WriteFault = 1U << 0,
++      // The guest made the page writable.
++      ProtectionChange = 1U << 1,
++      // The guest flushed the instruction cache for the page.
++      InstructionCacheFlush = 1U << 2,
++      // An entry on the page was translated again and the guest bytes of the new translation differ from those of
++      // the earlier one. The translation still held code when this was found out; the record covers every page of
++      // that translation.
++      RecompiledWithChangedBytes = 1U << 3,
++      // Another process reported that it wrote to the page.
++      CrossProcessWrite = 1U << 4,
++    };
++
++    CodeMapFileId FileId;
++    // Offset of the page from the start of the file mapping.
++    uint32_t PageOffset;
++    uint8_t Reasons;
++    uint8_t Reserved[3]; // 0
++  };
++  static_assert(sizeof(CodeWrite) == 16);
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -207,6 +237,9 @@ public:
+   // Appends an extension record (see CodeMap::Extension). Does nothing if the kind is not enabled.
+   void AppendExtension(uint8_t Kind, uint8_t Version, std::span<const std::byte> Payload);
+ 
++  // Appends an extension kind 3 record for the page that holds Address.
++  void AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Reason);
++
+   // Thread-safely commit any pending data to disk
+   void Flush(size_t Offset);
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 19f9ce3..d8f7751 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -145,6 +145,10 @@ public:
+   virtual void FlushAndCloseCodeMap() = 0;
+   // Commits buffered code map data when the process ends; the code map stays open. See CodeMapWriter::FlushAtExit.
+   virtual void FlushCodeMapAtExit(bool MayBlock) = 0;
++  // Records in the code map (extension kind 3) each page in the range that holds translated code of a file.
++  // Call it before the range is invalidated. Reason is one CodeMap::CodeWrite::Reasons bit.
++  FEX_DEFAULT_VISIBILITY virtual void
++  RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 86b382b..22bc1d1 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1588,6 +1588,8 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  CTX->RecordCodeWrite(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size),
++                       FEXCore::CodeMap::CodeWrite::InstructionCacheFlush);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1597,6 +1599,8 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  CTX->RecordCodeWrite(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size),
++                       FEXCore::CodeMap::CodeWrite::InstructionCacheFlush);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+@@ -1606,6 +1610,8 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+   }
+ 
+   std::scoped_lock Lock(ThreadCreationMutex);
++  CTX->RecordCodeWrite(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size),
++                       FEXCore::CodeMap::CodeWrite::CrossProcessWrite);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 26e5635..d519f83 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -85,6 +85,9 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+   }();
+ 
+   if (NeedsInvalidate) {
++    if (ProtIsWritable(Prot)) {
++      CTX.RecordCodeWrite(nullptr, AlignedBase, AlignedSize, FEXCore::CodeMap::CodeWrite::ProtectionChange);
++    }
+     // IntervalsLock cannot be held during invalidation
+     InvalidateIntervalInternal(AlignedBase, AlignedSize);
+   }
+@@ -238,6 +241,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+ 
++      CTX.RecordCodeWrite(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE,
++                          FEXCore::CodeMap::CodeWrite::WriteFault);
+       InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+ 
+       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index a24d0c4..0937fc1 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -902,16 +902,19 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
+ 
+ void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
+   std::scoped_lock Lock(ThreadCreationMutex);
++  CTX->RecordCodeWrite(nullptr, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), FEXCore::CodeMap::CodeWrite::InstructionCacheFlush);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+ void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+   std::scoped_lock Lock(ThreadCreationMutex);
++  CTX->RecordCodeWrite(nullptr, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), FEXCore::CodeMap::CodeWrite::InstructionCacheFlush);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
+   std::scoped_lock Lock(ThreadCreationMutex);
++  CTX->RecordCodeWrite(nullptr, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), FEXCore::CodeMap::CodeWrite::CrossProcessWrite);
+   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+ }
+ 
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 7ee39a1..7a01b8e 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -158,3 +158,45 @@ TEST_CASE("CodeMap - flush at exit writes the partial buffer") {
+   REQUIRE(Parsed.contains(MainFileId));
+   CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000, 0x2000});
+ }
++
++TEST_CASE("CodeMap - code write records") {
++  TempFileOpener Plain, Off, On;
++  TestImage Image;
++  auto Write = [&](TempFileOpener& Opener, uint32_t Mask, bool WithRecords) {
++    {
++      FEXCore::CodeMapWriter Writer(Opener, true);
++      Writer.SetExtensionMask(Mask);
++      Writer.AppendSetMainExecutable(Image.File, true);
++      Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++      if (WithRecords) {
++        Writer.AppendCodeWrite(Image.Section, MainBase + 0x2345, CodeMap::CodeWrite::WriteFault);
++        Writer.AppendCodeWrite(Image.Section, MainBase + 0x3000, CodeMap::CodeWrite::RecompiledWithChangedBytes);
++      }
++    }
++    return Opener.Read();
++  };
++
++  const auto PlainBytes = Write(Plain, 0, false);
++  CHECK(Write(Off, 0, true) == PlainBytes);
++
++  const auto OnBytes = Write(On, CodeMap::Extension::KindBit(CodeMap::CodeWrite::Kind), true);
++  REQUIRE(OnBytes.size() == PlainBytes.size() + 2 * 36);
++  const uint8_t Expected[36] = {
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xdc, 0xff, 0xff, 0xff, // marker
++    3,    1,    0,    0,    16,   0,    0,    0,                            // kind 3, version 1, payload 16 bytes
++    0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,                         // file id
++    0x00, 0x20, 0x00, 0x00,                                                 // page offset 0x2000
++    0x01, 0,    0,    0,                                                    // reasons: bit 0, write fault
++  };
++  CHECK(memcmp(OnBytes.data() + PlainBytes.size(), Expected, sizeof(Expected)) == 0);
++  // Test vector "kind 3": page 0x3000, reasons bit 3 (translated again with changed bytes).
++  const uint8_t Kind3Vector[36] = {
++    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xdc, 0xff, 0xff, 0xff, 0x03, 0x01, 0x00, 0x00, 0x10, 0x00,
++    0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x30, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++  };
++  CHECK(memcmp(OnBytes.data() + PlainBytes.size() + 36, Kind3Vector, sizeof(Kind3Vector)) == 0);
++
++  const auto Parsed = On.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000});
++}
