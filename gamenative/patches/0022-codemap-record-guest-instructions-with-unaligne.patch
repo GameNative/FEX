@@ -37,7 +37,7 @@ APITests: a test vector for kind 6.
  6 files changed, 115 insertions(+), 2 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 92af9f9..e9e252f 100644
+index 2e627f8..c0c714a 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -231,6 +231,7 @@ public:
@@ -48,9 +48,9 @@ index 92af9f9..e9e252f 100644
      if (RecordBlockRuns) {
        BlockRunsContext = this;
        CPU::CodeBuffer::OnFree = &ContextImpl::CodeBufferFreed;
-@@ -609,6 +610,17 @@ public:
-   fextl::unordered_map<CodeMapFileId, FileFamilies> InstructionFamiliesByFile;
-   bool InstructionFamiliesWriteThrough {};
+@@ -615,6 +616,17 @@ public:
+   void WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState* Thread);
+   std::atomic<uint64_t> CodeMapStateWrittenMS {CodeMapStartMS};
  
 +  // Code map extension kind 6 (CodeMap::UnalignedAccess). Called by the unaligned access handler with the host PC of
 +  // the access in JIT code.
@@ -67,11 +67,11 @@ index 92af9f9..e9e252f 100644
    static constexpr size_t MaxCodeWritePages = 1 << 16;
    static constexpr size_t MaxCodeHashes = 1 << 20;
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index c2bc0a5..6ffac0a 100644
+index 04b56a5..734842b 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
-@@ -876,6 +876,20 @@ void CodeMapWriter::AppendInstructionFamilies(CodeMapFileId FileId, uint32_t Fam
-   AppendExtension(CodeMap::InstructionFamilies::Kind, CodeMap::InstructionFamilies::Version, std::as_bytes(std::span {&Data, 1}));
+@@ -885,6 +885,20 @@ bool CodeMapWriter::AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, Fil
+   return true;
  }
  
 +void CodeMapWriter::AppendUnalignedAccess(const FEXCore::ExecutableFileSectionInfo& Section, uint64_t Address, uint8_t Class) {
@@ -92,11 +92,11 @@ index c2bc0a5..6ffac0a 100644
    // See CodeMap::ExternalLibraryInfo
    auto ExternalFileId = FileInfo.FileId;
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index ae995c5..8eced17 100644
+index 579ebff..738c03b 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -904,6 +904,33 @@ void ContextImpl::WriteInstructionFamiliesAtExit(bool MayBlock) {
-   InstructionFamiliesWriteThrough = true;
+@@ -950,6 +950,33 @@ void ContextImpl::WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState
+   WriteCodeMapState(Thread);
  }
  
 +void ContextImpl::RecordUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint8_t Class) {
@@ -167,7 +167,7 @@ index 01e5bb2..8fd35f7 100644
  
  } // namespace FEXCore::ArchHelpers::Arm64
 diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
-index 0bb17fc..858ca33 100644
+index 4c6b5c3..69dae59 100644
 --- a/FEXCore/include/FEXCore/Core/CodeCache.h
 +++ b/FEXCore/include/FEXCore/Core/CodeCache.h
 @@ -300,6 +300,27 @@ struct CodeMap {
@@ -198,9 +198,9 @@ index 0bb17fc..858ca33 100644
    struct ParsedContents {
      fextl::string Filename;
      fextl::set<uint64_t> Blocks;
-@@ -381,6 +402,9 @@ public:
-   // Appends an extension kind 5 record for a file that was registered with PrepareExtensionFile.
-   void AppendInstructionFamilies(CodeMapFileId FileId, uint32_t Families);
+@@ -392,6 +413,9 @@ public:
+   // serialize the calls for one file. Returns true if a record was appended.
+   bool AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, FileFamilies& File);
  
 +  // Appends an extension kind 6 record for the guest instruction at Address.
 +  void AppendUnalignedAccess(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Class);
@@ -209,18 +209,18 @@ index 0bb17fc..858ca33 100644
    void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
  
 diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
-index 24c672a..977c6ff 100644
+index 02b1226..65c0167 100644
 --- a/unittests/APITests/CodeMap.cpp
 +++ b/unittests/APITests/CodeMap.cpp
-@@ -444,6 +444,7 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
-       const CodeMap::BlockRuns::Block Runs[] = {{0x1000, 3, 0}, {0x1005, 255, 1}};
-       Writer.AppendBlockRuns(MainFileId, Runs);
+@@ -446,6 +446,7 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
        Writer.AppendInstructionFamilies(MainFileId, CodeMap::InstructionFamilies::X87 | CodeMap::InstructionFamilies::AVX2);
+       FEXCore::CodeMapWriter::FileFamilies Families {CodeMap::InstructionFamilies::SSE3, 0, false};
+       Writer.AppendInstructionFamiliesIfChanged(MainFileId, Families);
 +      Writer.AppendUnalignedAccess(Image.Section, MainBase + 0x1abc, CodeMap::UnalignedAccess::AtomicRMW);
      }
      Writer.AppendCodeWrite(Image.Section, MainBase + 0x2000, CodeMap::CodeWrite::WriteFault);
      Writer.AppendBlock(Image.Section, MainBase + 0x1234);
-@@ -656,3 +657,22 @@ TEST_CASE("CodeMap - instruction families of single instructions") {
+@@ -688,3 +689,22 @@ TEST_CASE("CodeMap - instruction families of single instructions") {
    CHECK(Families("") == 0);
    CHECK(Families("c4e2") == 0);
  }

@@ -17,24 +17,29 @@ emitted into generated code. Code loaded from a code cache is not
 decoded, so it is not seen.
 
 Record payload, 16 bytes: file id (u64), families (u32, a bit set) and a
-zero u32. One record per file is written at the code map flush at exit;
-files that gain families later get another record at once. Readers OR
-the families of one file.
+zero u32. The record holds the families seen so far in the file. It is
+written with each kind 1 or kind 4 batch (or, with neither bit set, on
+the first decode at least 10 s after the last write) and at the code map
+flush at exit, only for files whose families changed since their last
+record; after the exit flush, new families are written at once. A batch
+that writes a record also commits the code map buffer, so a process that
+is killed keeps it. Readers OR the families of one file.
 
 With the bit clear nothing changes: no classification, no records.
 
-APITests: a test vector for kind 5 and a table of instructions with
+APITests: a test vector for kind 5, records written only on change and
+present in a map read before exit, and a table of instructions with
 their families.
 ---
- FEXCore/Source/Interface/Context/Context.h  |  15 ++
- FEXCore/Source/Interface/Core/CodeCache.cpp | 205 ++++++++++++++++++++
- FEXCore/Source/Interface/Core/Core.cpp      |  67 +++++++
- FEXCore/include/FEXCore/Core/CodeCache.h    |  44 +++++
- unittests/APITests/CodeMap.cpp              |  74 +++++++
- 5 files changed, 405 insertions(+)
+ FEXCore/Source/Interface/Context/Context.h  |  21 ++
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 214 ++++++++++++++++++++
+ FEXCore/Source/Interface/Core/Core.cpp      | 179 +++++++++++++---
+ FEXCore/include/FEXCore/Core/CodeCache.h    |  61 ++++++
+ unittests/APITests/CodeMap.cpp              | 106 ++++++++++
+ 5 files changed, 550 insertions(+), 31 deletions(-)
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
-index 1aec42d..92af9f9 100644
+index 1aec42d..2e627f8 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
 +++ b/FEXCore/Source/Interface/Context/Context.h
 @@ -230,6 +230,7 @@ public:
@@ -53,7 +58,7 @@ index 1aec42d..92af9f9 100644
        CodeMapWriter->FlushAtExit(MayBlock);
      }
    }
-@@ -594,6 +596,19 @@ public:
+@@ -594,6 +596,25 @@ public:
    size_t BlockRunsPendingDone {};
    uint64_t BlockRunsPendingSinceMS {};
  
@@ -62,22 +67,28 @@ index 1aec42d..92af9f9 100644
 +  void RecordInstructionFamilies(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint32_t Families);
 +  void WriteInstructionFamiliesAtExit(bool MayBlock);
 +  std::mutex InstructionFamiliesMutex;
-+  struct FileFamilies {
-+    uint32_t Families;
-+    // The file is not written to the code map.
-+    bool Skip;
-+  };
-+  fextl::unordered_map<CodeMapFileId, FileFamilies> InstructionFamiliesByFile;
++  fextl::unordered_map<CodeMapFileId, FEXCore::CodeMapWriter::FileFamilies> InstructionFamiliesByFile;
 +  bool InstructionFamiliesWriteThrough {};
++
++  // Kinds 5 and 7 are written as state so far: at each kind 1 or kind 4 batch (or, without either, at the first
++  // decode after ExecutedBlocksWriteMS since the last write) and at exit, a record only when its state changed.
++  bool WritesCodeMapState() const {
++    return RecordInstructionFamiliesEnabled;
++  }
++  // Called without the batch locks held.
++  void WriteCodeMapState(FEXCore::Core::InternalThreadState* Thread);
++  // Decode-time trigger when no batches are written (bits 0 and 3 clear).
++  void WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState* Thread);
++  std::atomic<uint64_t> CodeMapStateWrittenMS {CodeMapStartMS};
 +
    // Code map extension kind 3 (CodeMap::CodeWrite).
    static constexpr size_t MaxCodeWritePages = 1 << 16;
    static constexpr size_t MaxCodeHashes = 1 << 20;
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index 3b55a9e..c2bc0a5 100644
+index 3b55a9e..04b56a5 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
-@@ -671,6 +671,211 @@ void CodeMapWriter::AppendBlockRuns(CodeMapFileId FileId, std::span<const CodeMa
+@@ -671,6 +671,220 @@ void CodeMapWriter::AppendBlockRuns(CodeMapFileId FileId, std::span<const CodeMa
    }
  }
  
@@ -286,14 +297,135 @@ index 3b55a9e..c2bc0a5 100644
 +  AppendExtension(CodeMap::InstructionFamilies::Kind, CodeMap::InstructionFamilies::Version, std::as_bytes(std::span {&Data, 1}));
 +}
 +
++bool CodeMapWriter::AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, FileFamilies& File) {
++  if (File.Skip || File.Families == File.Written) {
++    return false;
++  }
++  AppendInstructionFamilies(FileId, File.Families);
++  File.Written = File.Families;
++  return true;
++}
++
  void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
    // See CodeMap::ExternalLibraryInfo
    auto ExternalFileId = FileInfo.FileId;
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 5dd166c..ae995c5 100644
+index 5dd166c..579ebff 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -840,6 +840,70 @@ void ContextImpl::WriteExecutedBlocksAtExit(bool MayBlock) {
+@@ -588,6 +588,7 @@ void ContextImpl::BlockRunMarker(FEXCore::Core::InternalThreadState* Thread, Cod
+   const auto Section = FirstRun ? SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP) : std::nullopt;
+ 
+   bool Done = false;
++  bool Batch = false;
+   {
+     auto lk = GuardSignalDeferringSection<std::unique_lock>(BlockRunsMutex, Thread);
+     switch (State.load(std::memory_order::relaxed)) {
+@@ -622,6 +623,7 @@ void ContextImpl::BlockRunMarker(FEXCore::Core::InternalThreadState* Thread, Cod
+       }
+       if (Pending >= ExecutedBlocksWriteCount || NowMS - BlockRunsPendingSinceMS >= ExecutedBlocksWriteMS) {
+         WritePendingBlockRuns();
++        Batch = true;
+       }
+       break;
+     }
+@@ -644,6 +646,9 @@ void ContextImpl::BlockRunMarker(FEXCore::Core::InternalThreadState* Thread, Cod
+   if (FirstRun) {
+     RecordExecutedBlock(Thread, GuestRIP);
+   }
++  if (Batch && WritesCodeMapState()) {
++    WriteCodeMapState(Thread);
++  }
+   if (Done) {
+     constexpr uint32_t NOP = 0xd503201f;
+     auto Head = reinterpret_cast<uint32_t*>(RegionBegin + Data->Marker.HeadOffset);
+@@ -765,42 +770,54 @@ void ContextImpl::RecordExecutedBlock(FEXCore::Core::InternalThreadState* Thread
+   const uint32_t Offset = GuestRIP - Section->FileStartVA;
+   const auto FileId = Section->FileInfo.FileId;
+ 
+-  auto lk = GuardSignalDeferringSection<std::unique_lock>(ExecutedBlocksMutex, Thread);
+-  if (ExecutedBlockCount >= MaxExecutedBlocks) {
+-    return;
+-  }
++  // True when a batch was written (not a write-through after exit).
++  const bool Batch = [&] {
++    auto lk = GuardSignalDeferringSection<std::unique_lock>(ExecutedBlocksMutex, Thread);
++    if (ExecutedBlockCount >= MaxExecutedBlocks) {
++      return false;
++    }
+ 
+-  auto [FileIt, NewFile] = ExecutedBlockFileIndex.try_emplace(FileId, ExecutedBlockFiles.size());
+-  if (NewFile) {
+-    if (!CodeMapWriter->PrepareExtensionFile(*Section)) {
+-      ExecutedBlockFileIndex.erase(FileIt);
+-      return;
++    auto [FileIt, NewFile] = ExecutedBlockFileIndex.try_emplace(FileId, ExecutedBlockFiles.size());
++    if (NewFile) {
++      if (!CodeMapWriter->PrepareExtensionFile(*Section)) {
++        ExecutedBlockFileIndex.erase(FileIt);
++        return false;
++      }
++      ExecutedBlockFiles.push_back(FileId);
+     }
+-    ExecutedBlockFiles.push_back(FileId);
+-  }
+-  const uint64_t FileIndex = FileIt->second;
++    const uint64_t FileIndex = FileIt->second;
+ 
+-  auto& Page = ExecutedBlockPages[FileIndex << 20 | Offset >> 12];
+-  const uint16_t PageOffset = Offset & 0xfff;
+-  auto It = std::lower_bound(Page.begin(), Page.end(), PageOffset);
+-  if (It != Page.end() && *It == PageOffset) {
+-    return;
+-  }
+-  Page.insert(It, PageOffset);
+-  if (++ExecutedBlockCount == MaxExecutedBlocks) {
+-    LogMan::Msg::IFmt("Code map: {} executed blocks recorded, no more are recorded", MaxExecutedBlocks);
+-  }
++    auto& Page = ExecutedBlockPages[FileIndex << 20 | Offset >> 12];
++    const uint16_t PageOffset = Offset & 0xfff;
++    auto It = std::lower_bound(Page.begin(), Page.end(), PageOffset);
++    if (It != Page.end() && *It == PageOffset) {
++      return false;
++    }
++    Page.insert(It, PageOffset);
++    if (++ExecutedBlockCount == MaxExecutedBlocks) {
++      LogMan::Msg::IFmt("Code map: {} executed blocks recorded, no more are recorded", MaxExecutedBlocks);
++    }
+ 
+-  const auto NowMS =
+-    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+-  if (PendingExecutedBlocks.empty()) {
+-    PendingExecutedBlocksSinceMS = NowMS;
+-  }
+-  PendingExecutedBlocks.push_back(FileIndex << 32 | Offset);
++    const auto NowMS =
++      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++    if (PendingExecutedBlocks.empty()) {
++      PendingExecutedBlocksSinceMS = NowMS;
++    }
++    PendingExecutedBlocks.push_back(FileIndex << 32 | Offset);
+ 
+-  if (ExecutedBlocksWriteThrough || PendingExecutedBlocks.size() >= ExecutedBlocksWriteCount ||
+-      NowMS - PendingExecutedBlocksSinceMS >= ExecutedBlocksWriteMS) {
+-    WriteExecutedBlocks();
++    if (ExecutedBlocksWriteThrough) {
++      WriteExecutedBlocks();
++      return false;
++    }
++    if (PendingExecutedBlocks.size() >= ExecutedBlocksWriteCount || NowMS - PendingExecutedBlocksSinceMS >= ExecutedBlocksWriteMS) {
++      WriteExecutedBlocks();
++      return true;
++    }
++    return false;
++  }();
++
++  if (Batch && WritesCodeMapState()) {
++    WriteCodeMapState(Thread);
+   }
+ }
+ 
+@@ -840,6 +857,99 @@ void ContextImpl::WriteExecutedBlocksAtExit(bool MayBlock) {
    ExecutedBlocksWriteThrough = true;
  }
  
@@ -324,7 +456,7 @@ index 5dd166c..ae995c5 100644
 +  }
 +
 +  auto lk = GuardSignalDeferringSection<std::unique_lock>(InstructionFamiliesMutex, Thread);
-+  auto [It, NewFile] = InstructionFamiliesByFile.try_emplace(Section->FileInfo.FileId, FileFamilies {});
++  auto [It, NewFile] = InstructionFamiliesByFile.try_emplace(Section->FileInfo.FileId, FEXCore::CodeMapWriter::FileFamilies {});
 +  if (NewFile) {
 +    It->second.Skip = !CodeMapWriter->PrepareExtensionFile(*Section);
 +  }
@@ -334,7 +466,7 @@ index 5dd166c..ae995c5 100644
 +  }
 +  File.Families |= Families;
 +  if (InstructionFamiliesWriteThrough) {
-+    CodeMapWriter->AppendInstructionFamilies(It->first, File.Families);
++    CodeMapWriter->AppendInstructionFamiliesIfChanged(It->first, File);
 +  }
 +}
 +
@@ -349,33 +481,66 @@ index 5dd166c..ae995c5 100644
 +  } else if (!lk.try_lock()) {
 +    return;
 +  }
-+  if (InstructionFamiliesWriteThrough) {
-+    return;
-+  }
-+  for (const auto& [FileId, File] : InstructionFamiliesByFile) {
-+    if (!File.Skip && File.Families) {
-+      CodeMapWriter->AppendInstructionFamilies(FileId, File.Families);
-+    }
++  // Files whose families changed since the last batch.
++  for (auto& [FileId, File] : InstructionFamiliesByFile) {
++    CodeMapWriter->AppendInstructionFamiliesIfChanged(FileId, File);
 +  }
 +  // Code decoded later (for example during DLL detach) adds records at once.
 +  InstructionFamiliesWriteThrough = true;
 +}
 +
++void ContextImpl::WriteCodeMapState(FEXCore::Core::InternalThreadState* Thread) {
++  if (!CodeMapWriter) {
++    return;
++  }
++  CodeMapStateWrittenMS.store(
++    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),
++    std::memory_order_relaxed);
++  bool Wrote = false;
++  if (RecordInstructionFamiliesEnabled) {
++    auto lk = GuardSignalDeferringSection<std::unique_lock>(InstructionFamiliesMutex, Thread);
++    if (!InstructionFamiliesWriteThrough) {
++      for (auto& [FileId, File] : InstructionFamiliesByFile) {
++        Wrote |= CodeMapWriter->AppendInstructionFamiliesIfChanged(FileId, File);
++      }
++    }
++  }
++  if (Wrote) {
++    // A process killed from outside keeps what reached the file.
++    CodeMapWriter->CommitBuffered();
++  }
++}
++
++void ContextImpl::WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState* Thread) {
++  const auto NowMS =
++    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++  auto Last = CodeMapStateWrittenMS.load(std::memory_order_relaxed);
++  if (NowMS - Last < ExecutedBlocksWriteMS ||
++      !CodeMapStateWrittenMS.compare_exchange_strong(Last, NowMS, std::memory_order_relaxed)) {
++    return;
++  }
++  WriteCodeMapState(Thread);
++}
++
  void ContextImpl::RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) {
    if (!RecordEntryFlagsEnabled || !CodeMapWriter || Address >= (1ULL << 62)) {
      return;
-@@ -1087,6 +1151,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -1087,6 +1197,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
        Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo);
      }
      const auto& CodeBlocks = BlockInfo->Blocks;
 +    if (RecordInstructionFamiliesEnabled) [[unlikely]] {
 +      RecordInstructionFamilies(Thread, GuestRIP, DecodedInstructionFamilies(*BlockInfo));
 +    }
++    // Without kind 1 or kind 4 batches, kinds 5 and 7 are written from here on the same 10 s rule.
++    if (WritesCodeMapState() && !EmitBlockMarkers()) [[unlikely]] {
++      WriteCodeMapStateOnSchedule(Thread);
++    }
  
      Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
 diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
-index b2fa3d5..0bb17fc 100644
+index b2fa3d5..4c6b5c3 100644
 --- a/FEXCore/include/FEXCore/Core/CodeCache.h
 +++ b/FEXCore/include/FEXCore/Core/CodeCache.h
 @@ -259,6 +259,47 @@ struct CodeMap {
@@ -426,29 +591,55 @@ index b2fa3d5..0bb17fc 100644
    struct ParsedContents {
      fextl::string Filename;
      fextl::set<uint64_t> Blocks;
-@@ -337,6 +378,9 @@ public:
+@@ -337,6 +378,20 @@ public:
    // registered with PrepareExtensionFile.
    void AppendBlockRuns(CodeMapFileId FileId, std::span<const CodeMap::BlockRuns::Block> SortedBlocks);
  
 +  // Appends an extension kind 5 record for a file that was registered with PrepareExtensionFile.
 +  void AppendInstructionFamilies(CodeMapFileId FileId, uint32_t Families);
 +
++  // Kind 5 state of one file: the families seen so far and those of its last record.
++  struct FileFamilies {
++    uint32_t Families;
++    uint32_t Written;
++    // The file is not written to the code map.
++    bool Skip;
++  };
++  // Appends a kind 5 record with the families seen so far when they changed since the file's last record. Callers
++  // serialize the calls for one file. Returns true if a record was appended.
++  bool AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, FileFamilies& File);
++
    // Appends an extension kind 2 record for the entry at Address.
    void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
  
+@@ -351,6 +406,12 @@ public:
+   // release it. In that case, or when another thread is about to flush a full buffer, nothing is written.
+   void FlushAtExit(bool MayBlock);
+ 
++  // Commits the buffered data now, so that records written during the session survive a process that is killed. Never
++  // waits for the lock: when another thread holds it, nothing is written.
++  void CommitBuffered() {
++    TryFlushPending();
++  }
++
+ private:
+   void RegisterFile(const FEXCore::ExecutableFileInfo&);
+ 
 diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
-index 9ab260e..24c672a 100644
+index 9ab260e..02b1226 100644
 --- a/unittests/APITests/CodeMap.cpp
 +++ b/unittests/APITests/CodeMap.cpp
-@@ -443,6 +443,7 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
+@@ -443,6 +443,9 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
      if (WithLaterKinds) {
        const CodeMap::BlockRuns::Block Runs[] = {{0x1000, 3, 0}, {0x1005, 255, 1}};
        Writer.AppendBlockRuns(MainFileId, Runs);
 +      Writer.AppendInstructionFamilies(MainFileId, CodeMap::InstructionFamilies::X87 | CodeMap::InstructionFamilies::AVX2);
++      FEXCore::CodeMapWriter::FileFamilies Families {CodeMap::InstructionFamilies::SSE3, 0, false};
++      Writer.AppendInstructionFamiliesIfChanged(MainFileId, Families);
      }
      Writer.AppendCodeWrite(Image.Section, MainBase + 0x2000, CodeMap::CodeWrite::WriteFault);
      Writer.AppendBlock(Image.Section, MainBase + 0x1234);
-@@ -582,3 +583,76 @@ TEST_CASE("CodeMap - block run decoder rejects bad payloads and buckets") {
+@@ -582,3 +585,106 @@ TEST_CASE("CodeMap - block run decoder rejects bad payloads and buckets") {
    CHECK(CodeMap::BlockRuns::BucketOf(1'800'000) == 7);
    CHECK(CodeMap::BlockRuns::BucketOf(~0ULL) == 7);
  }
@@ -470,6 +661,36 @@ index 9ab260e..24c672a 100644
 +  const auto Bytes = Opener.Read();
 +  REQUIRE(Bytes.size() == 40 + 12 + Kind5.size());
 +  CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.end()) == Kind5);
++}
++
++TEST_CASE("CodeMap - instruction family records as state so far") {
++  using F = CodeMap::InstructionFamilies;
++  TempFileOpener Opener;
++  TestImage Image;
++  FEXCore::CodeMapWriter Writer(Opener, true);
++  Writer.SetExtensionMask(CodeMap::Extension::KindBit(F::Kind));
++  Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++  REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++
++  // A batch writes the families seen so far, a batch without changes writes nothing, new bits write the whole state.
++  FEXCore::CodeMapWriter::FileFamilies File {F::X87, 0, false};
++  CHECK(Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  CHECK(!Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  File.Families |= F::AVX;
++  CHECK(Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  CHECK(!Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  FEXCore::CodeMapWriter::FileFamilies Skipped {F::SSE3, 0, true};
++  CHECK(!Writer.AppendInstructionFamiliesIfChanged(MainFileId, Skipped));
++
++  // The map is cut off before exit (no exit flush, the writer is still open): the committed records are in the file.
++  CHECK(Opener.Read().empty());
++  Writer.CommitBuffered();
++  const auto Bytes = Opener.Read();
++  REQUIRE(Bytes.size() == 40 + 12 + 2 * 36);
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.begin() + 88) ==
++        FromHex("ffffffffffffffffdcffffff050100001000000088776655443322110100000000000000"));
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 88, Bytes.end()) ==
++        FromHex("ffffffffffffffffdcffffff050100001000000088776655443322114100000000000000"));
 +}
 +
 +TEST_CASE("CodeMap - instruction families of single instructions") {
