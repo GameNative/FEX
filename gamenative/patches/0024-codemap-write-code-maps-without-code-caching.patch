@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Wed, 2 Dec 2026 10:14:11 +0530
+Subject: [PATCH] CodeMap: write code maps without code caching
+
+Adds the EnableCodeMap option (FEX_ENABLECODEMAP, default off). With it
+set, the Windows image tracker creates the code map writer for the main
+executable as it does with EnableCodeCachingWIP, but code caching stays
+off: no cache is loaded or enabled for a mapped image, and the code
+buffer is not started at its maximal size.
+
+The extension records and the block markers of kinds 1 and 4 only
+depend on the writer and CodeMapExtensions, so they work the same in a
+process that has the map on and caching off.
+
+With EnableCodeMap off nothing changes. The option does not change the
+generated code and is not part of the code cache key.
+---
+ .../Source/Interface/Config/Config.json.in    |  9 +++
+ FEXCore/include/FEXCore/Core/CodeCache.h      |  7 +++
+ Source/Windows/Common/ImageTracker.cpp        | 17 +++---
+ unittests/APITests/CodeMap.cpp                | 60 +++++++++++++++++++
+ 4 files changed, 86 insertions(+), 7 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 8c75346..1e69f8f 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -26,6 +26,15 @@
+           "Enable the code caching subsystem"
+         ]
+       },
++      "EnableCodeMap": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "false",
++        "Desc": [
++          "Write a code map of the guest code this process translated, also without the code caching subsystem",
++          "EnableCodeCachingWIP writes one too; this option alone does not load caches or change the code buffer"
++        ]
++      },
+       "CodeMapIndirectBranches": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index 0e5dbc9..b8a3b7d 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -81,6 +81,13 @@ using CodeMapFileId = uint64_t;
+  * itself should be skipped in that case).
+  */
+ struct CodeMap {
++  // Whether a process writes a code map: with EnableCodeMap, or with EnableCodeCachingWIP (which always wrote one).
++  // EnableCodeMap alone turns on neither code caching, cache loading nor the larger code buffer.
++  // A process that generates a cache never writes one.
++  static constexpr bool IsWriterEnabled(bool EnableCodeMap, bool EnableCodeCaching, bool IsGeneratingCache) {
++    return (EnableCodeMap || EnableCodeCaching) && !IsGeneratingCache;
++  }
++
+   // Describes the location of an entry block compiled during execution
+   struct FEX_PACKED Entry {
+     CodeMapFileId FileId;
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index d48b4ee..00527d7 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -170,7 +170,8 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+     }
+   }
+ 
+-  if (FEXCore::Config::Get_ENABLECODECACHINGWIP() && !IsGeneratingCache) {
++  const bool EnableCodeCaching = FEXCore::Config::Get_ENABLECODECACHINGWIP();
++  if (FEXCore::CodeMap::IsWriterEnabled(FEXCore::Config::Get_ENABLECODEMAP(), EnableCodeCaching, IsGeneratingCache)) {
+     if (MainImage) {
+       LARGE_INTEGER Time;
+       NtQuerySystemTime(&Time);
+@@ -191,13 +192,15 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+         CTX.SetCodeMapWriter(std::move(Writer));
+       }
+     }
+-    if (!ActiveCodeMapPath.empty()) {
+-      LoadAOTImages(*ImageInfo);
+-    }
++    if (EnableCodeCaching) {
++      if (!ActiveCodeMapPath.empty()) {
++        LoadAOTImages(*ImageInfo);
++      }
+ 
+-    auto AOTImage = AOTImages.find(ID);
+-    if (AOTImage != AOTImages.end() && AOTImage->second.CacheFile) {
+-      CTX.GetCodeCache().EnableLoadedSection(nullptr, *AOTImage->second.CacheFile, ImageInfo->SectionInfo);
++      auto AOTImage = AOTImages.find(ID);
++      if (AOTImage != AOTImages.end() && AOTImage->second.CacheFile) {
++        CTX.GetCodeCache().EnableLoadedSection(nullptr, *AOTImage->second.CacheFile, ImageInfo->SectionInfo);
++      }
+     }
+   }
+ 
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 9424175..a33f9ba 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -787,3 +787,63 @@ TEST_CASE("CodeMap - kinds 5 and 7 in a map cut off before exit") {
+     CHECK(S.OtherGuestBytes <= Summaries.back().OtherGuestBytes);
+   }
+ }
++
++TEST_CASE("CodeMap - map on, caching off writes a map with records; both off writes nothing") {
++  CHECK(CodeMap::IsWriterEnabled(true, false, false));
++  CHECK(CodeMap::IsWriterEnabled(false, true, false));
++  CHECK(CodeMap::IsWriterEnabled(true, true, false));
++  CHECK(!CodeMap::IsWriterEnabled(false, false, false));
++  CHECK(!CodeMap::IsWriterEnabled(true, false, true));
++  CHECK(!CodeMap::IsWriterEnabled(true, true, true));
++
++  const std::vector<uint32_t> Offsets = {0x1000, 0x1005, 0x1040};
++  const std::vector<CodeMap::BlockRuns::Block> Runs = {{0x1000, 3, 0}, {0x1005, 255, 1}, {0x1040, 1, 2}};
++  // The image tracker's path: a writer exists only when the rule says so, and it is set up the same way for both options.
++  auto Run = [&](TempFileOpener& Opener, bool EnableCodeMap, bool EnableCodeCaching, bool WithRecords = true) {
++    if (!CodeMap::IsWriterEnabled(EnableCodeMap, EnableCodeCaching, false)) {
++      return;
++    }
++    TestImage Image;
++    FEXCore::CodeMapWriter Writer(Opener, false);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::ExecutedBlocks::Kind) | CodeMap::Extension::KindBit(CodeMap::BlockRuns::Kind));
++    Writer.AppendSetMainExecutable(Image.File, true);
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++    if (WithRecords) {
++      Writer.AppendExecutedBlocks(MainFileId, Offsets);
++      Writer.AppendBlockRuns(MainFileId, Runs);
++    }
++  };
++
++  TempFileOpener MapOnly, CachingOnly, BothOff, NoRecords;
++  Run(NoRecords, true, false, false);
++  const size_t Start = NoRecords.Read().size();
++  REQUIRE(Start != 0);
++  Run(MapOnly, true, false);
++  Run(CachingOnly, false, true);
++  Run(BothOff, false, false);
++
++  const auto Bytes = MapOnly.Read();
++  REQUIRE(!Bytes.empty());
++  // The same map as with code caching on.
++  CHECK(Bytes == CachingOnly.Read());
++  const auto Parsed = MapOnly.Parse();
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000});
++
++  // Both extension records follow the main executable and the entry.
++  std::vector<uint8_t> Kinds;
++  size_t Offset = Start;
++  while (Offset + 20 <= Bytes.size()) {
++    REQUIRE(Bytes[Offset + 8] == 0xdc);
++    Kinds.push_back(Bytes[Offset + 12]);
++    uint32_t PayloadBytes;
++    memcpy(&PayloadBytes, &Bytes[Offset + 16], sizeof(PayloadBytes));
++    Offset += 20 + PayloadBytes;
++  }
++  CHECK(Offset == Bytes.size());
++  CHECK(Kinds == std::vector<uint8_t> {CodeMap::ExecutedBlocks::Kind, CodeMap::BlockRuns::Kind});
++
++  // No writer: no file is opened and nothing is written.
++  CHECK(BothOff.Path.empty());
++}

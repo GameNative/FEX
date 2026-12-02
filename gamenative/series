@@ -21,3 +21,4 @@
 0021-codemap-record-the-instruction-families-decoded.patch
 0022-codemap-record-guest-instructions-with-unaligne.patch
 0023-codemap-summarize-the-guest-code-translated-by.patch
+0024-codemap-write-code-maps-without-code-caching.patch
