@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Wed, 2 Dec 2026 07:24:09 +0530
+Subject: [PATCH] CodeMap: record guest instructions with unaligned atomic
+ accesses
+
+Adds extension record kind 6 (version 1), written when bit 5 (value 32)
+of CodeMapExtensions is set. It records a guest instruction of a mapped
+file whose host access was handled by the unaligned access handler (the
+access faulted on alignment and was emulated or backpatched).
+
+HandleUnalignedAccess now reads the faulting host instruction, runs the
+existing handler, and when the handler succeeded for JIT code and the
+bit is set, gives the host PC and a class to RecordUnalignedAccess. The
+guest RIP comes from RestoreRIPFromHostPC. Each (RIP, class) of a mapped
+file is recorded once and written at once, at most 32768 per class per
+process, so that many ordered accesses cannot crowd out atomic ones. Classes:
+1 atomic read-modify-write (CAS, CASP, atomic memory operations,
+exclusive loads and stores), 2 load-acquire or store-release (TSO
+emulation of plain accesses, atomic loads and stores).
+
+Record payload, 16 bytes: file id (u64), offset of the instruction in
+the file mapping (u32), class (u8, a bit set) and 3 zero bytes. Readers
+OR the classes of one instruction.
+
+Nothing changes in generated code. With the bit clear, a handled fault
+costs one more flag test.
+
+APITests: a test vector for kind 6.
+---
+ FEXCore/Source/Interface/Context/Context.h  | 12 +++++++++
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 14 +++++++++++
+ FEXCore/Source/Interface/Core/Core.cpp      | 27 +++++++++++++++++++++
+ FEXCore/Source/Utils/ArchHelpers/Arm64.cpp  | 20 +++++++++++++--
+ FEXCore/include/FEXCore/Core/CodeCache.h    | 24 ++++++++++++++++++
+ unittests/APITests/CodeMap.cpp              | 20 +++++++++++++++
+ 6 files changed, 115 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 2e627f8..c0c714a 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -231,6 +231,7 @@ public:
+     RecordExecutedBlocks = Writer && Writer->IsExtensionEnabled(CodeMap::ExecutedBlocks::Kind);
+     RecordBlockRuns = Writer && Writer->IsExtensionEnabled(CodeMap::BlockRuns::Kind) && EmitBlockRunCounters();
+     RecordInstructionFamiliesEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::InstructionFamilies::Kind);
++    RecordUnalignedAccesses = Writer && Writer->IsExtensionEnabled(CodeMap::UnalignedAccess::Kind);
+     if (RecordBlockRuns) {
+       BlockRunsContext = this;
+       CPU::CodeBuffer::OnFree = &ContextImpl::CodeBufferFreed;
+@@ -615,6 +616,17 @@ public:
+   void WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState* Thread);
+   std::atomic<uint64_t> CodeMapStateWrittenMS {CodeMapStartMS};
+ 
++  // Code map extension kind 6 (CodeMap::UnalignedAccess). Called by the unaligned access handler with the host PC of
++  // the access in JIT code.
++  void RecordUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint8_t Class);
++  static constexpr size_t MaxUnalignedAccesses = 1 << 16;
++  bool RecordUnalignedAccesses {};
++  std::mutex UnalignedAccessesMutex;
++  // RIP << 2 | Class for each instruction and class that was recorded.
++  fextl::unordered_set<uint64_t> UnalignedAccessesSeen;
++  size_t UnalignedAtomicCount {};
++  size_t UnalignedOrderedCount {};
++
+   // Code map extension kind 3 (CodeMap::CodeWrite).
+   static constexpr size_t MaxCodeWritePages = 1 << 16;
+   static constexpr size_t MaxCodeHashes = 1 << 20;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 04b56a5..734842b 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -885,6 +885,20 @@ bool CodeMapWriter::AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, Fil
+   return true;
+ }
+ 
++void CodeMapWriter::AppendUnalignedAccess(const FEXCore::ExecutableFileSectionInfo& Section, uint64_t Address, uint8_t Class) {
++  if (!IsExtensionEnabled(CodeMap::UnalignedAccess::Kind) || !IsWriteEnabled(Section)) {
++    return;
++  }
++  if (Address < Section.FileStartVA || Address - Section.FileStartVA > std::numeric_limits<uint32_t>::max()) {
++    return;
++  }
++
++  RegisterFile(Section.FileInfo);
++
++  const CodeMap::UnalignedAccess Data {Section.FileInfo.FileId, static_cast<uint32_t>(Address - Section.FileStartVA), Class, {}};
++  AppendExtension(CodeMap::UnalignedAccess::Kind, CodeMap::UnalignedAccess::Version, std::as_bytes(std::span {&Data, 1}));
++}
++
+ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
+   // See CodeMap::ExternalLibraryInfo
+   auto ExternalFileId = FileInfo.FileId;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 579ebff..738c03b 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -950,6 +950,33 @@ void ContextImpl::WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState
+   WriteCodeMapState(Thread);
+ }
+ 
++void ContextImpl::RecordUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint8_t Class) {
++  if (!RecordUnalignedAccesses || !CodeMapWriter) {
++    return;
++  }
++  const uint64_t RIP = RestoreRIPFromHostPC(Thread, HostPC);
++  if (RIP >= (1ULL << 62)) {
++    return;
++  }
++
++  auto Section = SyscallHandler->LookupExecutableFileSection(Thread, RIP);
++  if (!Section || Section->FileStartVA == 0) {
++    return;
++  }
++
++  {
++    auto lk = GuardSignalDeferringSection<std::unique_lock>(UnalignedAccessesMutex, Thread);
++    // Ordered accesses (TSO emulation of plain accesses) can be many: they get at most half of the table, so that
++    // atomic read-modify-write sites are kept.
++    auto& Count = Class == CodeMap::UnalignedAccess::Ordered ? UnalignedOrderedCount : UnalignedAtomicCount;
++    if (Count >= MaxUnalignedAccesses / 2 || !UnalignedAccessesSeen.insert(RIP << 2 | Class).second) {
++      return;
++    }
++    ++Count;
++  }
++  CodeMapWriter->AppendUnalignedAccess(*Section, RIP, Class);
++}
++
+ void ContextImpl::RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) {
+   if (!RecordEntryFlagsEnabled || !CodeMapWriter || Address >= (1ULL << 62)) {
+     return;
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb2..8fd35f7 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -1929,8 +1929,8 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
+ }
+ 
+ [[nodiscard]]
+-std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
+-                                             uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
++static std::optional<int32_t> HandleUnalignedAccessImpl(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
++                                                        uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
+ #ifdef ARCHITECTURE_arm64
+   constexpr bool is_arm64 = true;
+ #else
+@@ -2208,5 +2208,21 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   return std::nullopt;
+ }
+ 
++[[nodiscard]]
++std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
++                                             uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
++  // Read before the handler, which can backpatch the instruction.
++  const uint32_t Instr = *reinterpret_cast<const uint32_t*>(ProgramCounter);
++  const auto Result = HandleUnalignedAccessImpl(Thread, HandleType, ProgramCounter, GPRs, IsJIT);
++
++  auto CTX = static_cast<Context::ContextImpl*>(Thread->CTX);
++  if (Result && IsJIT && CTX->RecordUnalignedAccesses) [[unlikely]] {
++    const bool Ordered = (Instr & LDAXR_MASK) == LDAR_INST || (Instr & LDAXR_MASK) == LDAPR_INST || (Instr & LDAXR_MASK) == STLR_INST ||
++                         (Instr & RCPC2_MASK) == LDAPUR_INST || (Instr & RCPC2_MASK) == STLUR_INST;
++    CTX->RecordUnalignedAccess(Thread, ProgramCounter, Ordered ? CodeMap::UnalignedAccess::Ordered : CodeMap::UnalignedAccess::AtomicRMW);
++  }
++  return Result;
++}
++
+ 
+ } // namespace FEXCore::ArchHelpers::Arm64
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index 4c6b5c3..69dae59 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -300,6 +300,27 @@ struct CodeMap {
+   };
+   static_assert(sizeof(InstructionFamilies) == 16);
+ 
++  // Extension kind 6: a guest instruction whose access FEX's unaligned access handler handled (the host access
++  // faulted on alignment). Recorded once per instruction and class; readers OR the classes of one instruction.
++  struct FEX_PACKED UnalignedAccess {
++    static constexpr uint8_t Kind = 6;
++    static constexpr uint8_t Version = 1;
++
++    enum Classes : uint8_t {
++      // An atomic read-modify-write: compare and swap, an atomic memory operation, or an exclusive load or store.
++      AtomicRMW = 1U << 0,
++      // A load-acquire or store-release (TSO emulation of a plain access, or an atomic load or store).
++      Ordered = 1U << 1,
++    };
++
++    CodeMapFileId FileId;
++    // Offset of the guest instruction from the start of the file mapping.
++    uint32_t Offset;
++    uint8_t Class;
++    uint8_t Reserved[3]; // 0
++  };
++  static_assert(sizeof(UnalignedAccess) == 16);
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -392,6 +413,9 @@ public:
+   // serialize the calls for one file. Returns true if a record was appended.
+   bool AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, FileFamilies& File);
+ 
++  // Appends an extension kind 6 record for the guest instruction at Address.
++  void AppendUnalignedAccess(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Class);
++
+   // Appends an extension kind 2 record for the entry at Address.
+   void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
+ 
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 02b1226..65c0167 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -446,6 +446,7 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
+       Writer.AppendInstructionFamilies(MainFileId, CodeMap::InstructionFamilies::X87 | CodeMap::InstructionFamilies::AVX2);
+       FEXCore::CodeMapWriter::FileFamilies Families {CodeMap::InstructionFamilies::SSE3, 0, false};
+       Writer.AppendInstructionFamiliesIfChanged(MainFileId, Families);
++      Writer.AppendUnalignedAccess(Image.Section, MainBase + 0x1abc, CodeMap::UnalignedAccess::AtomicRMW);
+     }
+     Writer.AppendCodeWrite(Image.Section, MainBase + 0x2000, CodeMap::CodeWrite::WriteFault);
+     Writer.AppendBlock(Image.Section, MainBase + 0x1234);
+@@ -688,3 +689,22 @@ TEST_CASE("CodeMap - instruction families of single instructions") {
+   CHECK(Families("") == 0);
+   CHECK(Families("c4e2") == 0);
+ }
++
++// Shared test vector: other readers of code maps check the same bytes.
++TEST_CASE("CodeMap - unaligned access records") {
++  const auto Kind6 = FromHex("ffffffffffffffffdcffffff06010000100000008877665544332211bc1a000001000000");
++
++  TempFileOpener Opener;
++  TestImage Image;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::UnalignedAccess::Kind));
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    Writer.AppendUnalignedAccess(Image.Section, MainBase + 0x1abc, CodeMap::UnalignedAccess::AtomicRMW);
++    // Outside the file mapping: not written.
++    Writer.AppendUnalignedAccess(Image.Section, MainBase - 4, CodeMap::UnalignedAccess::Ordered);
++  }
++  const auto Bytes = Opener.Read();
++  REQUIRE(Bytes.size() == 40 + 12 + Kind6.size());
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.end()) == Kind6);
++}
+-- 
+2.43.0
+

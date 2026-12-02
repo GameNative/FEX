@@ -1,0 +1,751 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Wed, 2 Dec 2026 07:22:56 +0530
+Subject: [PATCH] CodeMap: record the instruction families decoded in each file
+
+Adds extension record kind 5 (version 1), written when bit 4 (value 16)
+of CodeMapExtensions is set. For each mapped file, it records which
+instruction families the frontend decoded in its code: x87, MMX, SSE3,
+SSSE3, SSE4.1, SSE4.2, AVX, AVX2, FMA, BMI1, BMI2, LZCNT, POPCNT, AES,
+SHA, PCLMUL, RDRAND, RDSEED, F16C, string instructions with a REP
+prefix, SYSCALL/SYSENTER, INT n, and 32-bit code.
+
+After a region is decoded, CodeMap::InstructionFamilies::Classify reads
+the bytes of each decoded instruction (prefixes, VEX fields and opcode)
+and the families of the region are ORed into a per-file set. Nothing is
+emitted into generated code. Code loaded from a code cache is not
+decoded, so it is not seen.
+
+Record payload, 16 bytes: file id (u64), families (u32, a bit set) and a
+zero u32. The record holds the families seen so far in the file. It is
+written with each kind 1 or kind 4 batch (or, with neither bit set, on
+the first decode at least 10 s after the last write) and at the code map
+flush at exit, only for files whose families changed since their last
+record; after the exit flush, new families are written at once. A batch
+that writes a record also commits the code map buffer, so a process that
+is killed keeps it. Readers OR the families of one file.
+
+With the bit clear nothing changes: no classification, no records.
+
+APITests: a test vector for kind 5, records written only on change and
+present in a map read before exit, and a table of instructions with
+their families.
+---
+ FEXCore/Source/Interface/Context/Context.h  |  21 ++
+ FEXCore/Source/Interface/Core/CodeCache.cpp | 214 ++++++++++++++++++++
+ FEXCore/Source/Interface/Core/Core.cpp      | 179 +++++++++++++---
+ FEXCore/include/FEXCore/Core/CodeCache.h    |  61 ++++++
+ unittests/APITests/CodeMap.cpp              | 106 ++++++++++
+ 5 files changed, 550 insertions(+), 31 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 1aec42d..2e627f8 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -230,6 +230,7 @@ public:
+     RecordEntryFlagsEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::EntryFlags::Kind);
+     RecordExecutedBlocks = Writer && Writer->IsExtensionEnabled(CodeMap::ExecutedBlocks::Kind);
+     RecordBlockRuns = Writer && Writer->IsExtensionEnabled(CodeMap::BlockRuns::Kind) && EmitBlockRunCounters();
++    RecordInstructionFamiliesEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::InstructionFamilies::Kind);
+     if (RecordBlockRuns) {
+       BlockRunsContext = this;
+       CPU::CodeBuffer::OnFree = &ContextImpl::CodeBufferFreed;
+@@ -253,6 +254,7 @@ public:
+     if (CodeMapWriter) {
+       WriteExecutedBlocksAtExit(MayBlock);
+       WriteBlockRunsAtExit(MayBlock);
++      WriteInstructionFamiliesAtExit(MayBlock);
+       CodeMapWriter->FlushAtExit(MayBlock);
+     }
+   }
+@@ -594,6 +596,25 @@ public:
+   size_t BlockRunsPendingDone {};
+   uint64_t BlockRunsPendingSinceMS {};
+ 
++  // Code map extension kind 5 (CodeMap::InstructionFamilies).
++  bool RecordInstructionFamiliesEnabled {};
++  void RecordInstructionFamilies(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint32_t Families);
++  void WriteInstructionFamiliesAtExit(bool MayBlock);
++  std::mutex InstructionFamiliesMutex;
++  fextl::unordered_map<CodeMapFileId, FEXCore::CodeMapWriter::FileFamilies> InstructionFamiliesByFile;
++  bool InstructionFamiliesWriteThrough {};
++
++  // Kinds 5 and 7 are written as state so far: at each kind 1 or kind 4 batch (or, without either, at the first
++  // decode after ExecutedBlocksWriteMS since the last write) and at exit, a record only when its state changed.
++  bool WritesCodeMapState() const {
++    return RecordInstructionFamiliesEnabled;
++  }
++  // Called without the batch locks held.
++  void WriteCodeMapState(FEXCore::Core::InternalThreadState* Thread);
++  // Decode-time trigger when no batches are written (bits 0 and 3 clear).
++  void WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState* Thread);
++  std::atomic<uint64_t> CodeMapStateWrittenMS {CodeMapStartMS};
++
+   // Code map extension kind 3 (CodeMap::CodeWrite).
+   static constexpr size_t MaxCodeWritePages = 1 << 16;
+   static constexpr size_t MaxCodeHashes = 1 << 20;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 3b55a9e..04b56a5 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -671,6 +671,220 @@ void CodeMapWriter::AppendBlockRuns(CodeMapFileId FileId, std::span<const CodeMa
+   }
+ }
+ 
++namespace {
++  constexpr bool InRange(uint8_t Value, uint8_t First, uint8_t Last) {
++    return Value >= First && Value <= Last;
++  }
++
++  // VEX encoded instruction: Map 1 (0F), 2 (0F 38) or 3 (0F 3A); Prefix 0 none, 1 66, 2 F3, 3 F2.
++  uint32_t ClassifyVEX(uint32_t Map, uint32_t Prefix, bool L, uint8_t Op) {
++    using F = CodeMap::InstructionFamilies;
++    if (Map == 2 && Prefix == 0 && (Op == 0xf2 || Op == 0xf3 || Op == 0xf7)) {
++      return F::BMI1;
++    }
++    if ((Map == 2 && ((Op == 0xf5 && Prefix != 1) || (Op == 0xf6 && Prefix == 3) || (Op == 0xf7 && Prefix != 0))) ||
++        (Map == 3 && Op == 0xf0 && Prefix == 3)) {
++      return F::BMI2;
++    }
++
++    uint32_t Families = F::AVX;
++    if (Prefix != 1) {
++      return Families;
++    }
++    if (Map == 1 && L &&
++        (InRange(Op, 0x60, 0x6d) || InRange(Op, 0x70, 0x76) || InRange(Op, 0xd1, 0xd5) || InRange(Op, 0xd7, 0xdf) ||
++         InRange(Op, 0xe0, 0xe5) || InRange(Op, 0xe8, 0xef) || InRange(Op, 0xf1, 0xf6) || InRange(Op, 0xf8, 0xfe))) {
++      Families |= F::AVX2;
++    }
++    if (Map == 2) {
++      if (Op == 0x16 || Op == 0x36 || InRange(Op, 0x45, 0x47) || InRange(Op, 0x58, 0x5a) || Op == 0x78 || Op == 0x79 || Op == 0x8c ||
++          Op == 0x8e || InRange(Op, 0x90, 0x93) ||
++          (L && (InRange(Op, 0x00, 0x0b) || InRange(Op, 0x1c, 0x1e) || InRange(Op, 0x20, 0x25) || InRange(Op, 0x28, 0x2b) ||
++                 InRange(Op, 0x30, 0x35) || InRange(Op, 0x37, 0x40)))) {
++        Families |= F::AVX2;
++      }
++      if (InRange(Op, 0x96, 0x9f) || InRange(Op, 0xa6, 0xaf) || InRange(Op, 0xb6, 0xbf)) {
++        Families |= F::FMA;
++      }
++      if (Op == 0x13) {
++        Families |= F::F16C;
++      }
++      if (InRange(Op, 0xdb, 0xdf)) {
++        Families |= F::AES;
++      }
++    }
++    if (Map == 3) {
++      if (Op == 0x00 || Op == 0x01 || Op == 0x02 || Op == 0x38 || Op == 0x39 || Op == 0x46 ||
++          (L && (Op == 0x0e || Op == 0x0f || Op == 0x42 || Op == 0x4c))) {
++        Families |= F::AVX2;
++      }
++      if (Op == 0x1d) {
++        Families |= F::F16C;
++      }
++      if (Op == 0x44) {
++        Families |= F::PCLMUL;
++      }
++      if (Op == 0xdf) {
++        Families |= F::AES;
++      }
++    }
++    return Families;
++  }
++} // namespace
++
++uint32_t CodeMap::InstructionFamilies::Classify(std::span<const uint8_t> Bytes, bool Is64Bit) {
++  size_t i = 0;
++  bool Has66 = false;
++  uint8_t RepPrefix = 0;
++  for (; i < Bytes.size(); ++i) {
++    const auto Byte = Bytes[i];
++    if (Byte == 0x66) {
++      Has66 = true;
++    } else if (Byte == 0xf2 || Byte == 0xf3) {
++      RepPrefix = Byte;
++    } else if (Byte != 0xf0 && Byte != 0x2e && Byte != 0x36 && Byte != 0x3e && Byte != 0x26 && Byte != 0x64 && Byte != 0x65 && Byte != 0x67) {
++      break;
++    }
++  }
++  if (Is64Bit && i < Bytes.size() && InRange(Bytes[i], 0x40, 0x4f)) {
++    ++i;
++  }
++  if (i >= Bytes.size()) {
++    return 0;
++  }
++  const auto Byte = [&](size_t Index) -> int {
++    return i + Index < Bytes.size() ? Bytes[i + Index] : -1;
++  };
++
++  const uint8_t Op = Bytes[i];
++  if ((Op == 0xc4 || Op == 0xc5) && Byte(1) >= 0 && (Is64Bit || (Byte(1) & 0xc0) == 0xc0)) {
++    if (Op == 0xc5) {
++      return Byte(2) < 0 ? 0 : ClassifyVEX(1, Byte(1) & 3, (Byte(1) >> 2) & 1, Byte(2));
++    }
++    if (Byte(2) < 0 || Byte(3) < 0) {
++      return 0;
++    }
++    return ClassifyVEX(Byte(1) & 0x1f, Byte(2) & 3, (Byte(2) >> 2) & 1, Byte(3));
++  }
++
++  if (InRange(Op, 0xd8, 0xdf)) {
++    return X87;
++  }
++  if (Op == 0xcd) {
++    return Interrupt;
++  }
++  if (RepPrefix && (InRange(Op, 0xa4, 0xa7) || InRange(Op, 0xaa, 0xaf) || InRange(Op, 0x6c, 0x6f))) {
++    return RepString;
++  }
++  if (Op != 0x0f || Byte(1) < 0) {
++    return 0;
++  }
++
++  // Mandatory prefix of legacy SSE: F2/F3 before 66.
++  const uint32_t Prefix = RepPrefix == 0xf3 ? 2 : RepPrefix == 0xf2 ? 3 : Has66 ? 1 : 0;
++  const uint8_t Op2 = Byte(1);
++  const int ModRM = Op2 == 0x38 || Op2 == 0x3a ? Byte(3) : Byte(2);
++
++  if (Op2 == 0x38 || Op2 == 0x3a) {
++    if (Byte(2) < 0) {
++      return 0;
++    }
++    const uint8_t Op3 = Byte(2);
++    uint32_t Families = 0;
++    if (Op2 == 0x38) {
++      if ((Prefix == 0 || Prefix == 1) && (InRange(Op3, 0x00, 0x0b) || InRange(Op3, 0x1c, 0x1e))) {
++        Families |= SSSE3 | (Prefix == 0 ? MMX : 0);
++      }
++      if (Prefix == 1 && (Op3 == 0x10 || Op3 == 0x14 || Op3 == 0x15 || Op3 == 0x17 || InRange(Op3, 0x20, 0x25) ||
++                          InRange(Op3, 0x28, 0x2b) || InRange(Op3, 0x30, 0x35) || InRange(Op3, 0x38, 0x41))) {
++        Families |= SSE4_1;
++      }
++      if ((Prefix == 1 && Op3 == 0x37) || (Prefix == 3 && (Op3 == 0xf0 || Op3 == 0xf1))) {
++        Families |= SSE4_2;
++      }
++      if (Prefix == 1 && InRange(Op3, 0xdb, 0xdf)) {
++        Families |= AES;
++      }
++      if (Prefix == 0 && InRange(Op3, 0xc8, 0xcd)) {
++        Families |= SHA;
++      }
++    } else {
++      if ((Prefix == 0 || Prefix == 1) && Op3 == 0x0f) {
++        Families |= SSSE3 | (Prefix == 0 ? MMX : 0);
++      }
++      if (Prefix == 1 && (InRange(Op3, 0x08, 0x0e) || InRange(Op3, 0x14, 0x17) || InRange(Op3, 0x20, 0x22) || InRange(Op3, 0x40, 0x42))) {
++        Families |= SSE4_1;
++      }
++      if (Prefix == 1 && InRange(Op3, 0x60, 0x63)) {
++        Families |= SSE4_2;
++      }
++      if (Prefix == 1 && Op3 == 0x44) {
++        Families |= PCLMUL;
++      }
++      if (Prefix == 1 && Op3 == 0xdf) {
++        Families |= AES;
++      }
++      if (Prefix == 0 && Op3 == 0xcc) {
++        Families |= SHA;
++      }
++    }
++    return Families;
++  }
++
++  if (Op2 == 0x05 || Op2 == 0x34) {
++    return Syscall;
++  }
++  if (Op2 == 0x0f) {
++    return MMX;
++  }
++  if (Op2 == 0x01 && (ModRM == 0xc8 || ModRM == 0xc9)) {
++    return SSE3;
++  }
++  if (Op2 == 0xc7 && ModRM >= 0 && (ModRM & 0xc0) == 0xc0 && Prefix != 2) {
++    const auto Reg = (ModRM >> 3) & 7;
++    return Reg == 6 ? RDRAND : Reg == 7 ? RDSEED : 0;
++  }
++  if (Prefix == 2) {
++    switch (Op2) {
++    case 0xb8: return POPCNT;
++    case 0xbc: return BMI1;
++    case 0xbd: return LZCNT;
++    case 0x12:
++    case 0x16: return SSE3;
++    case 0xd6: return MMX;
++    default: return 0;
++    }
++  }
++  if (Prefix == 3) {
++    return Op2 == 0x7c || Op2 == 0x7d || Op2 == 0xd0 || Op2 == 0xf0 || Op2 == 0x12 ? SSE3 : Op2 == 0xd6 ? MMX : 0;
++  }
++  if (Prefix == 1) {
++    return Op2 == 0x7c || Op2 == 0x7d || Op2 == 0xd0 ? SSE3 : 0;
++  }
++  if (InRange(Op2, 0x60, 0x7f) || InRange(Op2, 0xd1, 0xfe) || Op2 == 0xc4 || Op2 == 0xc5) {
++    return MMX;
++  }
++  return 0;
++}
++
++void CodeMapWriter::AppendInstructionFamilies(CodeMapFileId FileId, uint32_t Families) {
++  const CodeMap::InstructionFamilies Data {
++    .FileId = FileId,
++    .Families = Families,
++    .Reserved = 0,
++  };
++  AppendExtension(CodeMap::InstructionFamilies::Kind, CodeMap::InstructionFamilies::Version, std::as_bytes(std::span {&Data, 1}));
++}
++
++bool CodeMapWriter::AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, FileFamilies& File) {
++  if (File.Skip || File.Families == File.Written) {
++    return false;
++  }
++  AppendInstructionFamilies(FileId, File.Families);
++  File.Written = File.Families;
++  return true;
++}
++
+ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
+   // See CodeMap::ExternalLibraryInfo
+   auto ExternalFileId = FileInfo.FileId;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 5dd166c..579ebff 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -588,6 +588,7 @@ void ContextImpl::BlockRunMarker(FEXCore::Core::InternalThreadState* Thread, Cod
+   const auto Section = FirstRun ? SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP) : std::nullopt;
+ 
+   bool Done = false;
++  bool Batch = false;
+   {
+     auto lk = GuardSignalDeferringSection<std::unique_lock>(BlockRunsMutex, Thread);
+     switch (State.load(std::memory_order::relaxed)) {
+@@ -622,6 +623,7 @@ void ContextImpl::BlockRunMarker(FEXCore::Core::InternalThreadState* Thread, Cod
+       }
+       if (Pending >= ExecutedBlocksWriteCount || NowMS - BlockRunsPendingSinceMS >= ExecutedBlocksWriteMS) {
+         WritePendingBlockRuns();
++        Batch = true;
+       }
+       break;
+     }
+@@ -644,6 +646,9 @@ void ContextImpl::BlockRunMarker(FEXCore::Core::InternalThreadState* Thread, Cod
+   if (FirstRun) {
+     RecordExecutedBlock(Thread, GuestRIP);
+   }
++  if (Batch && WritesCodeMapState()) {
++    WriteCodeMapState(Thread);
++  }
+   if (Done) {
+     constexpr uint32_t NOP = 0xd503201f;
+     auto Head = reinterpret_cast<uint32_t*>(RegionBegin + Data->Marker.HeadOffset);
+@@ -765,42 +770,54 @@ void ContextImpl::RecordExecutedBlock(FEXCore::Core::InternalThreadState* Thread
+   const uint32_t Offset = GuestRIP - Section->FileStartVA;
+   const auto FileId = Section->FileInfo.FileId;
+ 
+-  auto lk = GuardSignalDeferringSection<std::unique_lock>(ExecutedBlocksMutex, Thread);
+-  if (ExecutedBlockCount >= MaxExecutedBlocks) {
+-    return;
+-  }
++  // True when a batch was written (not a write-through after exit).
++  const bool Batch = [&] {
++    auto lk = GuardSignalDeferringSection<std::unique_lock>(ExecutedBlocksMutex, Thread);
++    if (ExecutedBlockCount >= MaxExecutedBlocks) {
++      return false;
++    }
+ 
+-  auto [FileIt, NewFile] = ExecutedBlockFileIndex.try_emplace(FileId, ExecutedBlockFiles.size());
+-  if (NewFile) {
+-    if (!CodeMapWriter->PrepareExtensionFile(*Section)) {
+-      ExecutedBlockFileIndex.erase(FileIt);
+-      return;
++    auto [FileIt, NewFile] = ExecutedBlockFileIndex.try_emplace(FileId, ExecutedBlockFiles.size());
++    if (NewFile) {
++      if (!CodeMapWriter->PrepareExtensionFile(*Section)) {
++        ExecutedBlockFileIndex.erase(FileIt);
++        return false;
++      }
++      ExecutedBlockFiles.push_back(FileId);
+     }
+-    ExecutedBlockFiles.push_back(FileId);
+-  }
+-  const uint64_t FileIndex = FileIt->second;
++    const uint64_t FileIndex = FileIt->second;
+ 
+-  auto& Page = ExecutedBlockPages[FileIndex << 20 | Offset >> 12];
+-  const uint16_t PageOffset = Offset & 0xfff;
+-  auto It = std::lower_bound(Page.begin(), Page.end(), PageOffset);
+-  if (It != Page.end() && *It == PageOffset) {
+-    return;
+-  }
+-  Page.insert(It, PageOffset);
+-  if (++ExecutedBlockCount == MaxExecutedBlocks) {
+-    LogMan::Msg::IFmt("Code map: {} executed blocks recorded, no more are recorded", MaxExecutedBlocks);
+-  }
++    auto& Page = ExecutedBlockPages[FileIndex << 20 | Offset >> 12];
++    const uint16_t PageOffset = Offset & 0xfff;
++    auto It = std::lower_bound(Page.begin(), Page.end(), PageOffset);
++    if (It != Page.end() && *It == PageOffset) {
++      return false;
++    }
++    Page.insert(It, PageOffset);
++    if (++ExecutedBlockCount == MaxExecutedBlocks) {
++      LogMan::Msg::IFmt("Code map: {} executed blocks recorded, no more are recorded", MaxExecutedBlocks);
++    }
+ 
+-  const auto NowMS =
+-    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+-  if (PendingExecutedBlocks.empty()) {
+-    PendingExecutedBlocksSinceMS = NowMS;
+-  }
+-  PendingExecutedBlocks.push_back(FileIndex << 32 | Offset);
++    const auto NowMS =
++      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++    if (PendingExecutedBlocks.empty()) {
++      PendingExecutedBlocksSinceMS = NowMS;
++    }
++    PendingExecutedBlocks.push_back(FileIndex << 32 | Offset);
+ 
+-  if (ExecutedBlocksWriteThrough || PendingExecutedBlocks.size() >= ExecutedBlocksWriteCount ||
+-      NowMS - PendingExecutedBlocksSinceMS >= ExecutedBlocksWriteMS) {
+-    WriteExecutedBlocks();
++    if (ExecutedBlocksWriteThrough) {
++      WriteExecutedBlocks();
++      return false;
++    }
++    if (PendingExecutedBlocks.size() >= ExecutedBlocksWriteCount || NowMS - PendingExecutedBlocksSinceMS >= ExecutedBlocksWriteMS) {
++      WriteExecutedBlocks();
++      return true;
++    }
++    return false;
++  }();
++
++  if (Batch && WritesCodeMapState()) {
++    WriteCodeMapState(Thread);
+   }
+ }
+ 
+@@ -840,6 +857,99 @@ void ContextImpl::WriteExecutedBlocksAtExit(bool MayBlock) {
+   ExecutedBlocksWriteThrough = true;
+ }
+ 
++// Families of the instructions of a decoded region (CodeMap::InstructionFamilies).
++static uint32_t DecodedInstructionFamilies(const auto& BlockInfo) {
++  uint32_t Families = 0;
++  for (const auto& Block : BlockInfo.Blocks) {
++    uint64_t Address = Block.Entry;
++    for (size_t i = 0; i < Block.NumInstructions; ++i) {
++      const auto Size = Block.DecodedInstructions[i].InstSize;
++      Families |= CodeMap::InstructionFamilies::Classify({reinterpret_cast<const uint8_t*>(Address), Size}, BlockInfo.Is64BitMode);
++      Address += Size;
++    }
++    if (Block.NumInstructions && !BlockInfo.Is64BitMode) {
++      Families |= CodeMap::InstructionFamilies::Code32;
++    }
++  }
++  return Families;
++}
++
++void ContextImpl::RecordInstructionFamilies(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint32_t Families) {
++  if (!Families || !CodeMapWriter) {
++    return;
++  }
++  auto Section = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
++  if (!Section || Section->FileStartVA == 0) {
++    return;
++  }
++
++  auto lk = GuardSignalDeferringSection<std::unique_lock>(InstructionFamiliesMutex, Thread);
++  auto [It, NewFile] = InstructionFamiliesByFile.try_emplace(Section->FileInfo.FileId, FEXCore::CodeMapWriter::FileFamilies {});
++  if (NewFile) {
++    It->second.Skip = !CodeMapWriter->PrepareExtensionFile(*Section);
++  }
++  auto& File = It->second;
++  if (File.Skip || (File.Families | Families) == File.Families) {
++    return;
++  }
++  File.Families |= Families;
++  if (InstructionFamiliesWriteThrough) {
++    CodeMapWriter->AppendInstructionFamiliesIfChanged(It->first, File);
++  }
++}
++
++void ContextImpl::WriteInstructionFamiliesAtExit(bool MayBlock) {
++  if (!RecordInstructionFamiliesEnabled) {
++    return;
++  }
++
++  std::unique_lock lk(InstructionFamiliesMutex, std::defer_lock);
++  if (MayBlock) {
++    lk.lock();
++  } else if (!lk.try_lock()) {
++    return;
++  }
++  // Files whose families changed since the last batch.
++  for (auto& [FileId, File] : InstructionFamiliesByFile) {
++    CodeMapWriter->AppendInstructionFamiliesIfChanged(FileId, File);
++  }
++  // Code decoded later (for example during DLL detach) adds records at once.
++  InstructionFamiliesWriteThrough = true;
++}
++
++void ContextImpl::WriteCodeMapState(FEXCore::Core::InternalThreadState* Thread) {
++  if (!CodeMapWriter) {
++    return;
++  }
++  CodeMapStateWrittenMS.store(
++    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),
++    std::memory_order_relaxed);
++  bool Wrote = false;
++  if (RecordInstructionFamiliesEnabled) {
++    auto lk = GuardSignalDeferringSection<std::unique_lock>(InstructionFamiliesMutex, Thread);
++    if (!InstructionFamiliesWriteThrough) {
++      for (auto& [FileId, File] : InstructionFamiliesByFile) {
++        Wrote |= CodeMapWriter->AppendInstructionFamiliesIfChanged(FileId, File);
++      }
++    }
++  }
++  if (Wrote) {
++    // A process killed from outside keeps what reached the file.
++    CodeMapWriter->CommitBuffered();
++  }
++}
++
++void ContextImpl::WriteCodeMapStateOnSchedule(FEXCore::Core::InternalThreadState* Thread) {
++  const auto NowMS =
++    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++  auto Last = CodeMapStateWrittenMS.load(std::memory_order_relaxed);
++  if (NowMS - Last < ExecutedBlocksWriteMS ||
++      !CodeMapStateWrittenMS.compare_exchange_strong(Last, NowMS, std::memory_order_relaxed)) {
++    return;
++  }
++  WriteCodeMapState(Thread);
++}
++
+ void ContextImpl::RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) {
+   if (!RecordEntryFlagsEnabled || !CodeMapWriter || Address >= (1ULL << 62)) {
+     return;
+@@ -1087,6 +1197,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+       Thread->ReuseDecodeHash = HashDecodedBlocks(BlockInfo);
+     }
+     const auto& CodeBlocks = BlockInfo->Blocks;
++    if (RecordInstructionFamiliesEnabled) [[unlikely]] {
++      RecordInstructionFamilies(Thread, GuestRIP, DecodedInstructionFamilies(*BlockInfo));
++    }
++    // Without kind 1 or kind 4 batches, kinds 5 and 7 are written from here on the same 10 s rule.
++    if (WritesCodeMapState() && !EmitBlockMarkers()) [[unlikely]] {
++      WriteCodeMapStateOnSchedule(Thread);
++    }
+ 
+     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index b2fa3d5..4c6b5c3 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -259,6 +259,47 @@ struct CodeMap {
+     static bool Decode(std::span<const std::byte> Payload, CodeMapFileId& FileId, fextl::vector<Block>& Blocks);
+   };
+ 
++  // Extension kind 5: instruction families that the frontend decoded in code of a file. Recorded per file; readers OR
++  // the families of one file.
++  struct FEX_PACKED InstructionFamilies {
++    static constexpr uint8_t Kind = 5;
++    static constexpr uint8_t Version = 1;
++
++    enum Families : uint32_t {
++      X87 = 1U << 0,
++      MMX = 1U << 1,
++      SSE3 = 1U << 2,
++      SSSE3 = 1U << 3,
++      SSE4_1 = 1U << 4,
++      SSE4_2 = 1U << 5,
++      AVX = 1U << 6,
++      AVX2 = 1U << 7,
++      FMA = 1U << 8,
++      BMI1 = 1U << 9,
++      BMI2 = 1U << 10,
++      LZCNT = 1U << 11,
++      POPCNT = 1U << 12,
++      AES = 1U << 13,
++      SHA = 1U << 14,
++      PCLMUL = 1U << 15,
++      RDRAND = 1U << 16,
++      RDSEED = 1U << 17,
++      F16C = 1U << 18,
++      RepString = 1U << 19,
++      Syscall = 1U << 20,
++      Interrupt = 1U << 21,
++      Code32 = 1U << 22,
++    };
++
++    // Families of one instruction from its bytes (the families of the mode, Code32, are not included).
++    static uint32_t Classify(std::span<const uint8_t> Bytes, bool Is64Bit);
++
++    CodeMapFileId FileId;
++    uint32_t Families;
++    uint32_t Reserved; // 0
++  };
++  static_assert(sizeof(InstructionFamilies) == 16);
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -337,6 +378,20 @@ public:
+   // registered with PrepareExtensionFile.
+   void AppendBlockRuns(CodeMapFileId FileId, std::span<const CodeMap::BlockRuns::Block> SortedBlocks);
+ 
++  // Appends an extension kind 5 record for a file that was registered with PrepareExtensionFile.
++  void AppendInstructionFamilies(CodeMapFileId FileId, uint32_t Families);
++
++  // Kind 5 state of one file: the families seen so far and those of its last record.
++  struct FileFamilies {
++    uint32_t Families;
++    uint32_t Written;
++    // The file is not written to the code map.
++    bool Skip;
++  };
++  // Appends a kind 5 record with the families seen so far when they changed since the file's last record. Callers
++  // serialize the calls for one file. Returns true if a record was appended.
++  bool AppendInstructionFamiliesIfChanged(CodeMapFileId FileId, FileFamilies& File);
++
+   // Appends an extension kind 2 record for the entry at Address.
+   void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
+ 
+@@ -351,6 +406,12 @@ public:
+   // release it. In that case, or when another thread is about to flush a full buffer, nothing is written.
+   void FlushAtExit(bool MayBlock);
+ 
++  // Commits the buffered data now, so that records written during the session survive a process that is killed. Never
++  // waits for the lock: when another thread holds it, nothing is written.
++  void CommitBuffered() {
++    TryFlushPending();
++  }
++
+ private:
+   void RegisterFile(const FEXCore::ExecutableFileInfo&);
+ 
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 9ab260e..02b1226 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -443,6 +443,9 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
+     if (WithLaterKinds) {
+       const CodeMap::BlockRuns::Block Runs[] = {{0x1000, 3, 0}, {0x1005, 255, 1}};
+       Writer.AppendBlockRuns(MainFileId, Runs);
++      Writer.AppendInstructionFamilies(MainFileId, CodeMap::InstructionFamilies::X87 | CodeMap::InstructionFamilies::AVX2);
++      FEXCore::CodeMapWriter::FileFamilies Families {CodeMap::InstructionFamilies::SSE3, 0, false};
++      Writer.AppendInstructionFamiliesIfChanged(MainFileId, Families);
+     }
+     Writer.AppendCodeWrite(Image.Section, MainBase + 0x2000, CodeMap::CodeWrite::WriteFault);
+     Writer.AppendBlock(Image.Section, MainBase + 0x1234);
+@@ -582,3 +585,106 @@ TEST_CASE("CodeMap - block run decoder rejects bad payloads and buckets") {
+   CHECK(CodeMap::BlockRuns::BucketOf(1'800'000) == 7);
+   CHECK(CodeMap::BlockRuns::BucketOf(~0ULL) == 7);
+ }
++
++// Shared test vector: other readers of code maps check the same bytes.
++TEST_CASE("CodeMap - instruction family records") {
++  const auto Kind5 = FromHex("ffffffffffffffffdcffffff050100001000000088776655443322110300400000000000");
++  using F = CodeMap::InstructionFamilies;
++
++  TempFileOpener Opener;
++  TestImage Image;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(F::Kind));
++    Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++    REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++    Writer.AppendInstructionFamilies(MainFileId, F::X87 | F::MMX | F::Code32);
++  }
++  const auto Bytes = Opener.Read();
++  REQUIRE(Bytes.size() == 40 + 12 + Kind5.size());
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.end()) == Kind5);
++}
++
++TEST_CASE("CodeMap - instruction family records as state so far") {
++  using F = CodeMap::InstructionFamilies;
++  TempFileOpener Opener;
++  TestImage Image;
++  FEXCore::CodeMapWriter Writer(Opener, true);
++  Writer.SetExtensionMask(CodeMap::Extension::KindBit(F::Kind));
++  Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++  REQUIRE(Writer.PrepareExtensionFile(Image.Section));
++
++  // A batch writes the families seen so far, a batch without changes writes nothing, new bits write the whole state.
++  FEXCore::CodeMapWriter::FileFamilies File {F::X87, 0, false};
++  CHECK(Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  CHECK(!Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  File.Families |= F::AVX;
++  CHECK(Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  CHECK(!Writer.AppendInstructionFamiliesIfChanged(MainFileId, File));
++  FEXCore::CodeMapWriter::FileFamilies Skipped {F::SSE3, 0, true};
++  CHECK(!Writer.AppendInstructionFamiliesIfChanged(MainFileId, Skipped));
++
++  // The map is cut off before exit (no exit flush, the writer is still open): the committed records are in the file.
++  CHECK(Opener.Read().empty());
++  Writer.CommitBuffered();
++  const auto Bytes = Opener.Read();
++  REQUIRE(Bytes.size() == 40 + 12 + 2 * 36);
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.begin() + 88) ==
++        FromHex("ffffffffffffffffdcffffff050100001000000088776655443322110100000000000000"));
++  CHECK(std::vector<uint8_t>(Bytes.begin() + 88, Bytes.end()) ==
++        FromHex("ffffffffffffffffdcffffff050100001000000088776655443322114100000000000000"));
++}
++
++TEST_CASE("CodeMap - instruction families of single instructions") {
++  using F = CodeMap::InstructionFamilies;
++  const auto Families = [](std::string_view Hex, bool Is64Bit = true) {
++    const auto Bytes = FromHex(Hex);
++    return F::Classify(Bytes, Is64Bit);
++  };
++
++  CHECK(Families("d9c0") == F::X87);
++  CHECK(Families("0f6fc1") == F::MMX);
++  CHECK(Families("660f6fc1") == 0);
++  CHECK(Families("0f77") == F::MMX);
++  CHECK(Families("480f7ec0") == F::MMX);
++  CHECK(Families("f20f7cc1") == F::SSE3);
++  CHECK(Families("f30f16c1") == F::SSE3);
++  CHECK(Families("0f01c8") == F::SSE3);
++  CHECK(Families("660f3800c1") == F::SSSE3);
++  CHECK(Families("0f3800c1") == (F::SSSE3 | F::MMX));
++  CHECK(Families("660f3a0fc108") == F::SSSE3);
++  CHECK(Families("660f3817c1") == F::SSE4_1);
++  CHECK(Families("660f3a16c001") == F::SSE4_1);
++  CHECK(Families("660f3837c1") == F::SSE4_2);
++  CHECK(Families("f20f38f1c1") == F::SSE4_2);
++  CHECK(Families("0f38f007") == 0);
++  CHECK(Families("c5f858c1") == F::AVX);
++  CHECK(Families("c5f9fec1") == F::AVX);
++  CHECK(Families("c5fdfec1") == (F::AVX | F::AVX2));
++  CHECK(Families("c4e27958c1") == (F::AVX | F::AVX2));
++  CHECK(Families("c4e2f1a9c2") == (F::AVX | F::FMA));
++  CHECK(Families("c4e270f2c2") == F::BMI1);
++  CHECK(Families("c4e273f6c2") == F::BMI2);
++  CHECK(Families("c4e37bf0c105") == F::BMI2);
++  CHECK(Families("c4e27913c1") == (F::AVX | F::F16C));
++  CHECK(Families("f30fbdc1") == F::LZCNT);
++  CHECK(Families("f30fb8c1") == F::POPCNT);
++  CHECK(Families("f30fbcc1") == F::BMI1);
++  CHECK(Families("0fbdc1") == 0);
++  CHECK(Families("660f38dcc1") == F::AES);
++  CHECK(Families("660f3a44c100") == F::PCLMUL);
++  CHECK(Families("0f38c9c1") == F::SHA);
++  CHECK(Families("0fc7f0") == F::RDRAND);
++  CHECK(Families("0fc7f8") == F::RDSEED);
++  CHECK(Families("f30fc7f8") == 0);
++  CHECK(Families("0fc70e") == 0);
++  CHECK(Families("f3a4") == F::RepString);
++  CHECK(Families("a4") == 0);
++  CHECK(Families("f348ab") == F::RepString);
++  CHECK(Families("0f05") == F::Syscall);
++  CHECK(Families("cd80") == F::Interrupt);
++  CHECK(Families("c5f858c1", false) == F::AVX);
++  CHECK(Families("c506", false) == 0);
++  CHECK(Families("") == 0);
++  CHECK(Families("c4e2") == 0);
++}
+-- 
+2.43.0
+
