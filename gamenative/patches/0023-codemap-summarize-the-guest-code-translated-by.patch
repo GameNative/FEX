@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Wed, 2 Dec 2026 07:24:59 +0530
+Subject: [PATCH] CodeMap: summarize the guest code translated by the process
+
+Adds extension record kind 7 (version 1), written when bit 6 (value 64)
+of CodeMapExtensions is set. It records how much guest code the process
+translated from mapped files and from other memory (JIT runtimes,
+unpacked or generated code): regions (translations of an entry), decoded
+blocks with at least one instruction, and the guest bytes of those
+blocks.
+
+GenerateIR adds the counts of each decoded region to relaxed atomic
+counters after a section lookup. Nothing is emitted into generated code.
+Code loaded from a code cache is not translated and is not counted.
+
+Record payload, 48 bytes: six u64, file regions, file blocks, file guest
+bytes, other regions, other blocks, other guest bytes. One record is
+written at the code map flush at exit. Readers take the largest value of
+each field.
+
+With the bit clear nothing changes.
+
+APITests: a test vector for kind 7.
+---
+ FEXCore/Source/Interface/Context/Context.h | 12 +++++++++
+ FEXCore/Source/Interface/Core/Core.cpp     | 30 ++++++++++++++++++++++
+ FEXCore/include/FEXCore/Core/CodeCache.h   | 21 +++++++++++++++
+ unittests/APITests/CodeMap.cpp             | 15 +++++++++++
+ 4 files changed, 78 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index e9e252f..405f922 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -232,6 +232,7 @@ public:
+     RecordBlockRuns = Writer && Writer->IsExtensionEnabled(CodeMap::BlockRuns::Kind) && EmitBlockRunCounters();
+     RecordInstructionFamiliesEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::InstructionFamilies::Kind);
+     RecordUnalignedAccesses = Writer && Writer->IsExtensionEnabled(CodeMap::UnalignedAccess::Kind);
++    RecordCodeSummaryEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::CodeSummary::Kind);
+     if (RecordBlockRuns) {
+       BlockRunsContext = this;
+       CPU::CodeBuffer::OnFree = &ContextImpl::CodeBufferFreed;
+@@ -256,6 +257,7 @@ public:
+       WriteExecutedBlocksAtExit(MayBlock);
+       WriteBlockRunsAtExit(MayBlock);
+       WriteInstructionFamiliesAtExit(MayBlock);
++      WriteCodeSummaryAtExit();
+       CodeMapWriter->FlushAtExit(MayBlock);
+     }
+   }
+@@ -621,6 +623,16 @@ public:
+   size_t UnalignedAtomicCount {};
+   size_t UnalignedOrderedCount {};
+ 
++  // Code map extension kind 7 (CodeMap::CodeSummary).
++  bool RecordCodeSummaryEnabled {};
++  void WriteCodeSummaryAtExit();
++  struct {
++    std::atomic<uint64_t> Regions;
++    std::atomic<uint64_t> Blocks;
++    std::atomic<uint64_t> GuestBytes;
++  } CodeSummaryCounts[2] {}; // file, other
++  std::atomic<bool> CodeSummaryWritten {};
++
+   // Code map extension kind 3 (CodeMap::CodeWrite).
+   static constexpr size_t MaxCodeWritePages = 1 << 16;
+   static constexpr size_t MaxCodeHashes = 1 << 20;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8eced17..02a8bfc 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -931,6 +931,22 @@ void ContextImpl::RecordUnalignedAccess(FEXCore::Core::InternalThreadState* Thre
+   CodeMapWriter->AppendUnalignedAccess(*Section, RIP, Class);
+ }
+ 
++void ContextImpl::WriteCodeSummaryAtExit() {
++  if (!RecordCodeSummaryEnabled || CodeSummaryWritten.exchange(true)) {
++    return;
++  }
++  const auto& File = CodeSummaryCounts[0];
++  const auto& Other = CodeSummaryCounts[1];
++  CodeMapWriter->AppendCodeSummary({
++    .FileRegions = File.Regions.load(std::memory_order_relaxed),
++    .FileBlocks = File.Blocks.load(std::memory_order_relaxed),
++    .FileGuestBytes = File.GuestBytes.load(std::memory_order_relaxed),
++    .OtherRegions = Other.Regions.load(std::memory_order_relaxed),
++    .OtherBlocks = Other.Blocks.load(std::memory_order_relaxed),
++    .OtherGuestBytes = Other.GuestBytes.load(std::memory_order_relaxed),
++  });
++}
++
+ void ContextImpl::RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) {
+   if (!RecordEntryFlagsEnabled || !CodeMapWriter || Address >= (1ULL << 62)) {
+     return;
+@@ -1181,6 +1197,20 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     if (RecordInstructionFamiliesEnabled) [[unlikely]] {
+       RecordInstructionFamilies(Thread, GuestRIP, DecodedInstructionFamilies(*BlockInfo));
+     }
++    if (RecordCodeSummaryEnabled) [[unlikely]] {
++      uint64_t Blocks = 0, GuestBytes = 0;
++      for (const auto& Block : CodeBlocks) {
++        if (Block.NumInstructions) {
++          ++Blocks;
++          GuestBytes += Block.Size;
++        }
++      }
++      const auto Section = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
++      auto& Counts = CodeSummaryCounts[Section && Section->FileStartVA != 0 ? 0 : 1];
++      Counts.Regions.fetch_add(1, std::memory_order_relaxed);
++      Counts.Blocks.fetch_add(Blocks, std::memory_order_relaxed);
++      Counts.GuestBytes.fetch_add(GuestBytes, std::memory_order_relaxed);
++    }
+ 
+     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index 858ca33..a309e0b 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -321,6 +321,22 @@ struct CodeMap {
+   };
+   static_assert(sizeof(UnalignedAccess) == 16);
+ 
++  // Extension kind 7: how much guest code the process translated, from mapped files and from other memory. A region
++  // is one translation of an entry, a block one decoded block of it with at least one instruction, and guest bytes the
++  // sizes of those blocks. Code loaded from a code cache is not included. Readers take the largest value of each field.
++  struct FEX_PACKED CodeSummary {
++    static constexpr uint8_t Kind = 7;
++    static constexpr uint8_t Version = 1;
++
++    uint64_t FileRegions;
++    uint64_t FileBlocks;
++    uint64_t FileGuestBytes;
++    uint64_t OtherRegions;
++    uint64_t OtherBlocks;
++    uint64_t OtherGuestBytes;
++  };
++  static_assert(sizeof(CodeSummary) == 48);
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -405,6 +421,11 @@ public:
+   // Appends an extension kind 6 record for the guest instruction at Address.
+   void AppendUnalignedAccess(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Class);
+ 
++  // Appends an extension kind 7 record.
++  void AppendCodeSummary(const CodeMap::CodeSummary& Summary) {
++    AppendExtension(CodeMap::CodeSummary::Kind, CodeMap::CodeSummary::Version, std::as_bytes(std::span {&Summary, 1}));
++  }
++
+   // Appends an extension kind 2 record for the entry at Address.
+   void AppendEntryFlags(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint32_t Flags);
+ 
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index 977c6ff..630a7c2 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -445,6 +445,7 @@ std::vector<uint8_t> WriteLaterKindsMap(TempFileOpener& Opener, uint32_t Mask, b
+       Writer.AppendBlockRuns(MainFileId, Runs);
+       Writer.AppendInstructionFamilies(MainFileId, CodeMap::InstructionFamilies::X87 | CodeMap::InstructionFamilies::AVX2);
+       Writer.AppendUnalignedAccess(Image.Section, MainBase + 0x1abc, CodeMap::UnalignedAccess::AtomicRMW);
++      Writer.AppendCodeSummary({1, 2, 3, 4, 5, 6});
+     }
+     Writer.AppendCodeWrite(Image.Section, MainBase + 0x2000, CodeMap::CodeWrite::WriteFault);
+     Writer.AppendBlock(Image.Section, MainBase + 0x1234);
+@@ -676,3 +677,17 @@ TEST_CASE("CodeMap - unaligned access records") {
+   REQUIRE(Bytes.size() == 40 + 12 + Kind6.size());
+   CHECK(std::vector<uint8_t>(Bytes.begin() + 52, Bytes.end()) == Kind6);
+ }
++
++// Shared test vector: other readers of code maps check the same bytes.
++TEST_CASE("CodeMap - code summary records") {
++  const auto Kind7 = FromHex("ffffffffffffffffdcffffff0701000034000000b004000000000000181500000000000050340300000000001e000000000000005a000"
++                             "00000000000001000000000000000000000");
++
++  TempFileOpener Opener;
++  {
++    FEXCore::CodeMapWriter Writer(Opener, true);
++    Writer.SetExtensionMask(CodeMap::Extension::KindBit(CodeMap::CodeSummary::Kind));
++    Writer.AppendCodeSummary({1200, 5400, 210000, 30, 90, 4096});
++  }
++  CHECK(Opener.Read() == Kind7);
++}
+-- 
+2.43.0
+

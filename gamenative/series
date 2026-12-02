@@ -17,3 +17,7 @@
 0017-codemap-record-code-pages-that-change-after-tran.patch
 0018-codemap-record-entries-after-a-context-restore-o.patch
 0019-codemap-record-the-guest-blocks-that-ran.patch
+0020-codemap-count-how-often-guest-blocks-ran-and-wh.patch
+0021-codemap-record-the-instruction-families-decoded.patch
+0022-codemap-record-guest-instructions-with-unaligne.patch
+0023-codemap-summarize-the-guest-code-translated-by.patch
