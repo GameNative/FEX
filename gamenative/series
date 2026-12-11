@@ -22,3 +22,4 @@
 0022-codemap-record-guest-instructions-with-unaligne.patch
 0023-codemap-summarize-the-guest-code-translated-by.patch
 0024-codemap-write-code-maps-without-code-caching.patch
+0025-windows-fex-exp-volatile-2-makes-private-rwx-volatile.patch
