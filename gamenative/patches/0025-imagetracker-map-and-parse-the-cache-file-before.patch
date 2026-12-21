@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Mon, 21 Dec 2026 08:25:19 +0530
+Subject: [PATCH] ImageTracker: map and parse the cache file before taking the
+ code invalidation mutex
+
+HandleImageMap took the code invalidation mutex and then opened, mapped
+and parsed the image's cache file. A guest can hook the system calls
+that takes: copy protection patches the x64 ntdll entry points of
+NtOpenFile, NtCreateSection, NtMapViewOfSection, NtQuerySection,
+NtQueryVirtualMemory, NtClose and others, and on ARM64EC a patched
+entry point sends the call into the guest's hook. Compiling the hook
+takes the same mutex shared, so the thread waited for itself and every
+other thread queued behind it: the process stayed idle with no window.
+
+Seen with Apollo Justice: Ace Attorney Trilogy when a cache for
+steamclient64.dll exists; that image is mapped after the hooks are in
+place.
+
+The file is now opened, mapped and parsed first. Under the mutex only
+the registration and EnableLoadedSection remain. A view that ends up
+unused is unmapped after the mutex is released.
+---
+ Source/Windows/Common/ImageTracker.cpp | 120 +++++++++++++++++--------
+ Source/Windows/Common/ImageTracker.h   |   8 +-
+ 2 files changed, 89 insertions(+), 39 deletions(-)
+
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index 00527d7dd..d3163159d 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -125,10 +125,26 @@ ImageTracker::MappedImageInfo::MappedImageInfo(std::string_view Path, uint64_t A
+   , SectionInfo {.FileInfo = Info, .FileStartVA = Address, .BeginVA = Address, .EndVA = Address + Nt->OptionalHeader.SizeOfImage} {}
+ 
+ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
+-  std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+   const fextl::string ModuleName {BaseName(Path)};
+   const auto Module = reinterpret_cast<HMODULE>(Address);
+   auto* Nt = reinterpret_cast<ArchImageNtHeaders*>(RtlImageNtHeader(Module));
++
++  // The cache file is opened, mapped and parsed before the code invalidation mutex is taken. The guest can hook the
++  // system calls this takes (copy protection patches the x64 ntdll entry points), and a hook is guest code: compiling
++  // it takes the same mutex, so under the mutex this thread would wait for itself.
++  struct PendingCacheGuard {
++    PendingCacheFile Pending;
++    ~PendingCacheGuard() {
++      // A view that no registered cache uses; runs after the mutex is released
++      if (Pending.View && !Pending.Cache) {
++        NtUnmapViewOfSection(NtCurrentProcess(), Pending.View);
++      }
++    }
++  } Guard {MapCacheFile(Path, Address, Nt, MainImage)};
++  auto& Pending = Guard.Pending;
++  bool CacheTaken = false;
++
++  std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+   MappedImageInfo* ImageInfo = nullptr;
+   {
+     auto Relocations = [&]() {
+@@ -142,6 +158,7 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+                                                std::forward_as_tuple(Path, Address, Nt, std::move(Relocations)));
+ 
+     if (!Inserted) {
++      Pending.Cache.reset();
+       return It->second.SectionInfo;
+     }
+ 
+@@ -193,8 +210,11 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+       }
+     }
+     if (EnableCodeCaching) {
+-      if (!ActiveCodeMapPath.empty()) {
+-        LoadAOTImages(*ImageInfo);
++      if (!ActiveCodeMapPath.empty() && Pending.Cache) {
++        CTX.GetCodeCache().RegisterMappedCodeBuffer(*Pending.Cache);
++        AOTImages[ID] = {.CacheFile = std::move(Pending.Cache)};
++        CacheTaken = true;
++        LogMan::Msg::IFmt("Loaded cache: {}", ID);
+       }
+ 
+       auto AOTImage = AOTImages.find(ID);
+@@ -223,6 +243,13 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+     }
+   }
+ 
++  if (CacheTaken) {
++    // The registered cache keeps its view for the life of the process
++    Pending.View = nullptr;
++  } else {
++    Pending.Cache.reset();
++  }
++
+   return ImageInfo->SectionInfo;
+ }
+ 
+@@ -250,12 +277,31 @@ int ImageTracker::OpenCodeMapFile() {
+   return _sopen(ActiveCodeMapPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, _SH_DENYRW, 0644);
+ }
+ 
+-void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
++ImageTracker::PendingCacheFile ImageTracker::MapCacheFile(std::string_view Path, uint64_t Address, ArchImageNtHeaders* Nt, bool MainImage) {
++  const bool EnableCodeCaching = FEXCore::Config::Get_ENABLECODECACHINGWIP();
++  if (!EnableCodeCaching || !FEXCore::CodeMap::IsWriterEnabled(FEXCore::Config::Get_ENABLECODEMAP(), EnableCodeCaching, IsGeneratingCache)) {
++    return {};
++  }
++
++  // Caches are only used once the main image has a code map; the main image sets it up in this same call
++  if (!MainImage && ActiveCodeMapPath.empty()) {
++    return {};
++  }
++
++  {
++    std::shared_lock Lk {ImagesLock};
++    if (MappedImages.contains(Address)) {
++      return {};
++    }
++  }
++
++  const MappedImageInfo ImageInfo {Path, Address, Nt, {}};
++
+   // Don't attempt cache loading for FEXOfflineCompiler itself
+   static bool IsFOC32 = ImageInfo.Info.Filename.ends_with("fexofflinecompiler32.exe");
+   static bool IsFOC64 = ImageInfo.Info.Filename.ends_with("fexofflinecompiler64.exe");
+   if (IsFOC32 || IsFOC64) {
+-    return;
++    return {};
+   }
+ 
+   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo.Info, false);
+@@ -269,39 +315,37 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
+   InitializeObjectAttributes(&FileAttr, &*CurrentFileName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+ 
+   ScopedHandle FileHandle;
+-  if (NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
+-    ScopedHandle SectionHandle;
+-    NTSTATUS Status = NtCreateSection(&*SectionHandle, SECTION_MAP_EXECUTE | SECTION_MAP_READ, nullptr, nullptr, PAGE_EXECUTE_READ, SEC_COMMIT,
+-                                      *FileHandle);
+-    if (!NT_SUCCESS(Status)) {
+-      LogMan::Msg::EFmt("Failed to create cache section for {}: {:#x}", ID, static_cast<uint32_t>(Status));
+-      return;
+-    }
+-    void* LoadAddress = nullptr;
+-    SIZE_T MappedSize = 0;
+-    // TODO: Consider NtMapViewOfSectionEx with MEM_EXTENDED_PARAMETER_EC_CODE;
+-    //       instead, we're eagerly copying all cache data to a dedicated buffer currently
+-    // MEM_EXTENDED_PARAMETER ECParam {};
+-    // ECParam.Type = MemExtendedParameterAttributeFlags;
+-    // ECParam.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+-    Status = NtMapViewOfSection(*SectionHandle, NtCurrentProcess(), &LoadAddress, 0, 0, nullptr, &MappedSize, ViewUnmap,
+-                                MEM_RESERVE | MEM_TOP_DOWN, PAGE_EXECUTE_READ);
+-    if (!NT_SUCCESS(Status)) {
+-      LogMan::Msg::EFmt("Failed to map cache view for {}: {:#x}", ID, static_cast<uint32_t>(Status));
+-      return;
+-    }
+-    LogMan::Msg::IFmt("Mapped cache view: {} at {} ({:#x} bytes)", ID, LoadAddress, MappedSize);
+-
+-    auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), MappedSize};
+-    auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, ImageInfo.Info, ImageInfo.SectionInfo.FileStartVA);
+-    if (MappedCache) {
+-      CTX.GetCodeCache().RegisterMappedCodeBuffer(*MappedCache);
+-      AOTImages[ID] = {.CacheFile = std::move(MappedCache)};
+-      LogMan::Msg::IFmt("Loaded cache: {}", ID);
+-    } else {
+-      NtUnmapViewOfSection(NtCurrentProcess(), LoadAddress);
+-      LogMan::Msg::EFmt("Failed to load cache: {}", ID);
+-    }
++  if (!NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
++    return {};
++  }
++
++  ScopedHandle SectionHandle;
++  NTSTATUS Status =
++    NtCreateSection(&*SectionHandle, SECTION_MAP_EXECUTE | SECTION_MAP_READ, nullptr, nullptr, PAGE_EXECUTE_READ, SEC_COMMIT, *FileHandle);
++  if (!NT_SUCCESS(Status)) {
++    LogMan::Msg::EFmt("Failed to create cache section for {}: {:#x}", ID, static_cast<uint32_t>(Status));
++    return {};
++  }
++  void* LoadAddress = nullptr;
++  SIZE_T MappedSize = 0;
++  // TODO: Consider NtMapViewOfSectionEx with MEM_EXTENDED_PARAMETER_EC_CODE;
++  //       instead, we're eagerly copying all cache data to a dedicated buffer currently
++  // MEM_EXTENDED_PARAMETER ECParam {};
++  // ECParam.Type = MemExtendedParameterAttributeFlags;
++  // ECParam.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
++  Status = NtMapViewOfSection(*SectionHandle, NtCurrentProcess(), &LoadAddress, 0, 0, nullptr, &MappedSize, ViewUnmap,
++                              MEM_RESERVE | MEM_TOP_DOWN, PAGE_EXECUTE_READ);
++  if (!NT_SUCCESS(Status)) {
++    LogMan::Msg::EFmt("Failed to map cache view for {}: {:#x}", ID, static_cast<uint32_t>(Status));
++    return {};
++  }
++  LogMan::Msg::IFmt("Mapped cache view: {} at {} ({:#x} bytes)", ID, LoadAddress, MappedSize);
++
++  auto CacheSpan = std::span {static_cast<std::byte*>(LoadAddress), MappedSize};
++  auto MappedCache = CTX.GetCodeCache().LoadCache(CacheSpan, ImageInfo.Info, Address);
++  if (!MappedCache) {
++    LogMan::Msg::EFmt("Failed to load cache: {}", ID);
+   }
++  return {.View = LoadAddress, .Cache = std::move(MappedCache)};
+ }
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/Common/ImageTracker.h b/Source/Windows/Common/ImageTracker.h
+index 438bcbc6f..abb80186f 100644
+--- a/Source/Windows/Common/ImageTracker.h
++++ b/Source/Windows/Common/ImageTracker.h
+@@ -59,7 +59,13 @@ private:
+     fextl::unique_ptr<FEXCore::MappedCodeCacheFile> CacheFile;
+   };
+ 
+-  void LoadAOTImages(MappedImageInfo& Info);
++  // A cache file that is mapped and parsed but not yet registered
++  struct PendingCacheFile {
++    void* View {};
++    fextl::unique_ptr<FEXCore::MappedCodeCacheFile> Cache;
++  };
++
++  PendingCacheFile MapCacheFile(std::string_view Path, uint64_t Address, ArchImageNtHeaders* Nt, bool MainImage);
+ 
+   FEXCore::Context::Context& CTX;
+ 
