@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 22 Dec 2026 08:24:35 +0530
+Subject: [PATCH] Windows: do not use the process heap under
+ ThreadCreationMutex
+
+ThreadCreationMutex is held by the memory notifications (NotifyMemoryAlloc,
+Free, Protect) for the whole system call, and by the image map
+notification, which the loader calls with the loader lock held. A thread
+that holds the process heap lock and grows the heap waits for the mutex
+in NotifyMemoryAlloc. If the image map path then allocates from the
+process heap, the two threads deadlock. With code caching on this
+happened at start in some games.
+
+Three calls under the mutex allocated from the process heap:
+- GetSectionFilePath, on every image map: RtlUnicodeStringToAnsiString
+  with allocation. It now converts into an fextl::string with
+  RtlUnicodeToMultiByteSize and RtlUnicodeToMultiByteN.
+- LoadAOTImages, on every image map with code caching on: the cache path
+  came from RtlCreateUnicodeStringFromAsciiz. It is now converted into an
+  fextl::vector with RtlMultiByteToUnicodeN. A path of 32767 characters or
+  more loads no cache.
+- The code map file, opened on the first append, which can run in a
+  memory notification: _sopen converts the name on the process heap. The
+  writer now opens the file when it is created for the main image at
+  process start, before other threads exist and without the mutex held.
+  Same name, flags and failure handling.
+
+The lock order and the point at which a cache is loaded do not change.
+---
+ Source/Windows/Common/ImageTracker.cpp | 20 +++++++++++++++++---
+ Source/Windows/Common/Module.h         | 18 ++++++++++++++----
+ 2 files changed, 31 insertions(+), 7 deletions(-)
+
+diff --git a/Source/Windows/Common/ImageTracker.cpp b/Source/Windows/Common/ImageTracker.cpp
+index 00527d7..807fcec 100644
+--- a/Source/Windows/Common/ImageTracker.cpp
++++ b/Source/Windows/Common/ImageTracker.cpp
+@@ -183,7 +183,9 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
+       if (!ec) {
+         ActiveCodeMapPath = fmt::format("{}{}.{}.bin", CodeMapDir, ID, Time.QuadPart);
+ 
+-        auto Writer = fextl::make_unique<FEXCore::CodeMapWriter>(*this, false);
++        // Open the file now, at process start: a lazy open on the first append can run in a memory notification
++        // with ThreadCreationMutex held, and _sopen allocates from the process heap.
++        auto Writer = fextl::make_unique<FEXCore::CodeMapWriter>(*this, true);
+ #ifdef _M_ARM64EC
+         Writer->AppendSetMainExecutable(ImageInfo->Info, true);
+ #else
+@@ -263,10 +265,22 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
+   const auto AnsiPath = fmt::format("\\??\\{}cache\\{}-{:016x}", FEX::Config::GetCacheDirectory(), ID, CodeCacheConfigId);
+ 
+   IO_STATUS_BLOCK IOSB;
+-  ScopedUnicodeString CurrentFileName(AnsiPath.c_str());
++  // Converted into FEX's own memory: RtlCreateUnicodeStringFromAsciiz allocates from the process heap, and this runs
++  // with ThreadCreationMutex held while a thread holding the heap lock can be waiting for it in NotifyMemoryAlloc.
++  if (AnsiPath.size() >= UNICODE_STRING_MAX_CHARS) {
++    return;
++  }
++  fextl::vector<WCHAR> PathW(AnsiPath.size() + 1);
++  ULONG PathBytes = 0;
++  if (RtlMultiByteToUnicodeN(PathW.data(), AnsiPath.size() * sizeof(WCHAR), &PathBytes, AnsiPath.data(), AnsiPath.size())) {
++    return;
++  }
++  UNICODE_STRING CurrentFileName {.Length = static_cast<USHORT>(PathBytes),
++                                  .MaximumLength = static_cast<USHORT>(PathW.size() * sizeof(WCHAR)),
++                                  .Buffer = PathW.data()};
+ 
+   OBJECT_ATTRIBUTES FileAttr;
+-  InitializeObjectAttributes(&FileAttr, &*CurrentFileName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
++  InitializeObjectAttributes(&FileAttr, &CurrentFileName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+ 
+   ScopedHandle FileHandle;
+   if (NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
+diff --git a/Source/Windows/Common/Module.h b/Source/Windows/Common/Module.h
+index 2076e1f..283c9d7 100644
+--- a/Source/Windows/Common/Module.h
++++ b/Source/Windows/Common/Module.h
+@@ -32,10 +32,20 @@ inline fextl::string GetSectionFilePath(uint64_t Address) {
+     return {};
+   }
+ 
+-  STRING PathA;
+-  RtlUnicodeStringToAnsiString(&PathA, &Buffer.Info.SectionFileName, TRUE);
+-  fextl::string Path(PathA.Buffer);
+-  RtlFreeAnsiString(&PathA);
++  // Called with ThreadCreationMutex held from the image map notification. Converts without
++  // RtlUnicodeStringToAnsiString, which allocates from the process heap: a thread that holds the heap
++  // lock can wait for ThreadCreationMutex in the memory allocation notification.
++  const auto& NameW = Buffer.Info.SectionFileName;
++  ULONG Size = 0;
++  if (RtlUnicodeToMultiByteSize(&Size, NameW.Buffer, NameW.Length)) {
++    return {};
++  }
++  fextl::string Path(Size, '\0');
++  ULONG Written = 0;
++  if (RtlUnicodeToMultiByteN(Path.data(), Size, &Written, NameW.Buffer, NameW.Length)) {
++    return {};
++  }
++  Path.resize(Written);
+ 
+   return Path;
+ }
