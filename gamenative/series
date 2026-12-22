@@ -23,3 +23,4 @@
 0023-codemap-summarize-the-guest-code-translated-by.patch
 0024-codemap-write-code-maps-without-code-caching.patch
 0025-windows-do-not-use-the-process-heap-under-thread.patch
+0026-opcodedispatcher-flush-df-at-instruction-boundar.patch

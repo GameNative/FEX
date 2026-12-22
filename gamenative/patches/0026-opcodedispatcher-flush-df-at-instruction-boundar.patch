@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 22 Dec 2026 09:52:17 +0530
+Subject: [PATCH] OpcodeDispatcher: Flush DF at instruction boundaries
+
+The partial register cache flush before each instruction stored the
+statically allocated registers but left DF in the cache until the end of
+the block. Inline self-modifying code handling rebuilds the guest state
+from the host context and the context in memory, then single-steps the
+faulting instruction, so a `std` or `cld` earlier in the same block was
+lost. A backward `rep stos` or `rep movs` that wrote its own code page
+was then replayed forwards.
+
+Flush DF along with the statically allocated registers. It is only
+written by a few instructions, so this adds a byte store after those.
+---
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 918ea07..2bc0003 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1239,8 +1239,11 @@ public:
+     if (SRAOnly) {
+       const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+       const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
++      // DF is also flushed so the context holds it at every instruction boundary, as state reconstruction for
++      // inline self-modifying code reads it from there.
++      const uint64_t DFMask = 1ull << DFIndex;
+ 
+-      Mask &= (GPRMask | FPRMask);
++      Mask &= (GPRMask | FPRMask | DFMask);
+       Bits &= Mask;
+     }
+ 
