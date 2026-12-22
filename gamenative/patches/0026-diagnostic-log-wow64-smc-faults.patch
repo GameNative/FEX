@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 22 Dec 2026 09:41:26 +0530
+Subject: [PATCH] Diagnostic: log WoW64 SMC faults, compiles and protections
+ for 0x10000000-0x12000000
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp        | 20 ++++++++
+ FEXCore/Source/Utils/LogManager.cpp           | 16 +++++++
+ FEXCore/include/FEXCore/Utils/LogManager.h    | 48 +++++++++++++++++++
+ Source/Windows/Common/InvalidationTracker.cpp | 16 ++++++-
+ Source/Windows/Common/Logging.cpp             |  6 +++
+ Source/Windows/WOW64/Module.cpp               | 37 +++++++++++++-
+ 6 files changed, 140 insertions(+), 3 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 98c20e4..db1b511 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1823,6 +1823,9 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
+   }
+   Thread->LookupCache->AddBlockMapping(Thread, GuestRIP, CodePages, reinterpret_cast<void*>(Entry.Host));
+   __atomic_fetch_add(&CodeReuseStats.Hits, 1, __ATOMIC_RELAXED);
++  if (LogMan::Diag::InRange(GuestRIP)) {
++    LogMan::Diag::Line().S("SMCDIAG reuse rip ").H(GuestRIP).Emit();
++  }
+ 
+   Thread->FrontendDecoder->DelayedDisownBuffer();
+   Thread->FrontendDecoder->ValidateDisownedOrFree();
+@@ -1832,6 +1835,17 @@ uintptr_t ContextImpl::TryReuseBlock(FEXCore::Core::InternalThreadState* Thread,
+ 
+ 
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
++  if (LogMan::Diag::InRange(GuestRIP)) {
++    const auto& S = Frame->State;
++    LogMan::Diag::Line L;
++    L.S("SMCDIAG enter rip ").H(GuestRIP).S(" maxinst ").H(MaxInst).S(" ecx ").H(S.gregs[X86State::REG_RCX] & 0xffffffff);
++    L.S(" edi ").H(S.gregs[X86State::REG_RDI] & 0xffffffff).S(" esi ").H(S.gregs[X86State::REG_RSI] & 0xffffffff);
++    L.S(" df ").H(S.flags[X86State::RFLAG_DF_RAW_LOC]).S(" bytes ").Bytes(reinterpret_cast<const uint8_t*>(GuestRIP), std::min<uint64_t>(8, 0x1000 - (GuestRIP & 0xfff)));
++    if (GuestRIP == 0x11029240 || GuestRIP == 0x11029241) {
++      L.S(" FAILBRANCH");
++    }
++    L.Emit();
++  }
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+     // Force MaxInst to only be one in this case.
+@@ -1910,6 +1924,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+         LOGMAN_THROW_A_FMT(CachedHostCode != 0, "Couldn't find GuestRIP in Disk Cache entrypoints!");
+ 
+         FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheHitCount, 1);
++        if (LogMan::Diag::InRange(GuestRIP)) {
++          LogMan::Diag::Line().S("SMCDIAG diskcache rip ").H(GuestRIP).Emit();
++        }
+         Thread->FrontendDecoder->DelayedDisownBuffer();
+ 
+         Thread->FrontendDecoder->ValidateDisownedOrFree();
+@@ -1996,6 +2013,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+       CheckRecompiledCode(Thread, GuestRIP, *Region);
+     }
+   }
++  if (LogMan::Diag::InRange(GuestRIP)) {
++    LogMan::Diag::Line().S("SMCDIAG compiled rip ").H(GuestRIP).S(" start ").H(StartAddr).S(" len ").H(Length).S(" pages ").H(CodePages.size()).Emit();
++  }
+ 
+   // Disk Cache
+   if (!CodeCache.IsGeneratingCache) {
+diff --git a/FEXCore/Source/Utils/LogManager.cpp b/FEXCore/Source/Utils/LogManager.cpp
+index 002bb62..8829440 100644
+--- a/FEXCore/Source/Utils/LogManager.cpp
++++ b/FEXCore/Source/Utils/LogManager.cpp
+@@ -47,4 +47,20 @@ namespace Msg {
+   }
+ 
+ } // namespace Msg
++
++namespace Diag {
++  LineHandler Handler {};
++  static uint32_t LinesEmitted {};
++  void EmitLine(const char* Line) {
++    if (!Handler) {
++      return;
++    }
++    const auto Count = __atomic_fetch_add(&LinesEmitted, 1, __ATOMIC_RELAXED);
++    if (Count < 20000) {
++      Handler(Line);
++    } else if (Count == 20000) {
++      Handler("SMCDIAG line cap reached\n");
++    }
++  }
++} // namespace Diag
+ } // namespace LogMan
+diff --git a/FEXCore/include/FEXCore/Utils/LogManager.h b/FEXCore/include/FEXCore/Utils/LogManager.h
+index 64093db..70f6ca4 100644
+--- a/FEXCore/include/FEXCore/Utils/LogManager.h
++++ b/FEXCore/include/FEXCore/Utils/LogManager.h
+@@ -40,6 +40,54 @@ static inline fmt::text_style DebugLevelStyle(uint32_t Level) {
+ 
+ constexpr DebugLevels MSG_LEVEL = INFO;
+ 
++// Diagnostic SMC log: fixed stack buffer, no heap, no locks, hard line cap.
++namespace Diag {
++  using LineHandler = void (*)(const char* Line);
++  FEX_DEFAULT_VISIBILITY extern LineHandler Handler;
++  FEX_DEFAULT_VISIBILITY void EmitLine(const char* Line);
++
++  inline bool InRange(uint64_t Address) {
++    return Address >= 0x10000000 && Address < 0x12000000;
++  }
++
++  struct Line {
++    char Buf[640];
++    size_t Len {};
++    Line& S(const char* Str) {
++      while (*Str && Len < sizeof(Buf) - 2) {
++        Buf[Len++] = *Str++;
++      }
++      return *this;
++    }
++    Line& H(uint64_t Value) {
++      char Tmp[17];
++      int N = 0;
++      do {
++        Tmp[N++] = "0123456789abcdef"[Value & 0xf];
++        Value >>= 4;
++      } while (Value && N < 16);
++      while (N && Len < sizeof(Buf) - 2) {
++        Buf[Len++] = Tmp[--N];
++      }
++      return *this;
++    }
++    Line& Bytes(const uint8_t* Ptr, size_t Count) {
++      for (size_t i = 0; i < Count; i++) {
++        if (Ptr[i] < 0x10) {
++          S("0");
++        }
++        H(Ptr[i]);
++      }
++      return *this;
++    }
++    void Emit() {
++      Buf[Len++] = '\n';
++      Buf[Len] = 0;
++      EmitLine(Buf);
++    }
++  };
++} // namespace Diag
++
+ // Note that all logging functions with the Fmt or _FMT suffix on them expect
+ // format strings as used by fmtlib (or C++ std::format).
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index d519f83..478296c 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -47,6 +47,9 @@ static bool ProtIsWritable(ULONG Prot) {
+ }
+ 
+ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
++  if (LogMan::Diag::InRange(Address)) {
++    LogMan::Diag::Line().S("SMCDIAG protect ").H(Address).S(" size ").H(Size).S(" prot ").H(Prot).Emit();
++  }
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+ 
+@@ -154,6 +157,9 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
+       uint64_t SectionEnd = SectionBase + Section->Misc.VirtualSize;
+       XIntervals.Insert({SectionBase, SectionEnd});
+       LastExecutableSectionEnd = std::max(LastExecutableSectionEnd, SectionEnd);
++      if (LogMan::Diag::InRange(SectionBase)) {
++        LogMan::Diag::Line().S("SMCDIAG image section ").H(SectionBase).S(" - ").H(SectionEnd).S(" chars ").H(Section->Characteristics).Emit();
++      }
+       if (Section->Characteristics & IMAGE_SCN_MEM_WRITE) {
+         LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionBase + Section->Misc.VirtualSize);
+         RWXIntervals.Insert({SectionBase, SectionBase + Section->Misc.VirtualSize});
+@@ -519,6 +525,9 @@ void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t
+ }
+ 
+ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
++  if (LogMan::Diag::InRange(Address)) {
++    LogMan::Diag::Line().S("SMCDIAG invalidate ").H(Address).S(" size ").H(Size).Emit();
++  }
+   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
+   CTX.InvalidateCodeBuffersCodeRange(Address, Size);
+   for (auto Thread : Threads) {
+@@ -567,8 +576,11 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
+           SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+           ULONG TmpProt = 0;
+           const ULONG TrapProt = GetTrapProt(Page);
+-          if (!NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TrapProt, &TmpProt) && (TmpProt & 0xff) != TrapProt &&
+-              (TmpProt & 0xff) == GetUntrapProt(Page)) {
++          const auto DiagStatus = NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, TrapProt, &TmpProt);
++          if (LogMan::Diag::InRange(Page)) {
++            LogMan::Diag::Line().S("SMCDIAG trap ").H(Page).S(" status ").H(static_cast<uint32_t>(DiagStatus)).S(" old ").H(TmpProt).S(" new ").H(TrapProt).Emit();
++          }
++          if (!DiagStatus && (TmpProt & 0xff) != TrapProt && (TmpProt & 0xff) == GetUntrapProt(Page)) {
+             RecordTrapped(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+           }
+         }
+diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
+index 21fbdfd..d7d3f23 100644
+--- a/Source/Windows/Common/Logging.cpp
++++ b/Source/Windows/Common/Logging.cpp
+@@ -40,6 +40,12 @@ void UnimplementedLog(const char* Func) {
+ } // namespace FEX::Windows::Logging
+ namespace FEX::Windows::Logging {
+ void Init() {
++  WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
++  if (WineDbgOut) {
++    LogMan::Diag::Handler = WineDbgOut;
++    LogMan::Diag::Line().S("SMCDIAG logging active").Emit();
++  }
++
+   FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+   if (SilentLog()) {
+     return;
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index b432e56..54c8b95 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -840,10 +840,42 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+     if (Thread) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+-      if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
++      const bool DiagInCode = CTX->IsAddressInCodeBuffer(Thread, Context->Pc);
++      const uint64_t DiagBlock = DiagInCode ? CTX->GetGuestBlockEntry(Thread) : 0;
++      const bool Diag = LogMan::Diag::InRange(FaultAddress) || LogMan::Diag::InRange(DiagBlock);
++      LogMan::Diag::Line DiagLine;
++      if (Diag) {
++        const auto& DiagConfig = SignalDelegator->GetConfig();
++        auto Reg = [&](int Index) -> uint64_t {
++          return Index < (int)DiagConfig.SRAGPRCount ? (Context->X[DiagConfig.SRAGPRMapping[Index]] & 0xffffffff) : ~0ULL;
++        };
++        DiagLine.S("SMCDIAG fault addr ").H(FaultAddress).S(" pc ").H(Context->Pc).S(" incode ").H(DiagInCode);
++        DiagLine.S(" block ").H(DiagBlock).S(" single ").H(DiagInCode && CTX->IsCurrentBlockSingleInst(Thread));
++        DiagLine.S(" pageinblock ").H(DiagInCode && CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK,
++                                                                                FEXCore::Utils::FEX_PAGE_SIZE));
++        if (DiagInCode) {
++          DiagLine.S(" faultrip ").H(CTX->RestoreRIPFromHostPC(Thread, Context->Pc));
++        }
++        DiagLine.S(" ecx ").H(Reg(FEXCore::X86State::REG_RCX)).S(" edi ").H(Reg(FEXCore::X86State::REG_RDI));
++        DiagLine.S(" esi ").H(Reg(FEXCore::X86State::REG_RSI)).S(" memdf ").H(Thread->CurrentFrame->State.flags[FEXCore::X86State::RFLAG_DF_RAW_LOC]);
++      }
++      const bool DiagHandled = InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress);
++      if (Diag && !DiagHandled) {
++        DiagLine.S(" NOT-RWX").Emit();
++      }
++      if (DiagHandled) {
+         if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+             CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+           Context::ReconstructThreadState(Context);
++          if (Diag) {
++            const auto& S = Thread->CurrentFrame->State;
++            DiagLine.S(" INLINE resume-rip ").H(S.rip).S(" rec-ecx ").H(S.gregs[FEXCore::X86State::REG_RCX] & 0xffffffff);
++            DiagLine.S(" rec-edi ").H(S.gregs[FEXCore::X86State::REG_RDI] & 0xffffffff).S(" rec-df ").H(S.flags[FEXCore::X86State::RFLAG_DF_RAW_LOC]);
++            if (LogMan::Diag::InRange(S.rip)) {
++              DiagLine.S(" insn ").Bytes(reinterpret_cast<const uint8_t*>(S.rip), std::min<uint64_t>(8, 0x1000 - (S.rip & 0xfff)));
++            }
++            DiagLine.Emit();
++          }
+           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+                             Thread->CurrentFrame->State.rip, FaultAddress);
+ 
+@@ -852,6 +884,9 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+           Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+           Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+         } else {
++          if (Diag) {
++            DiagLine.S(" PLAIN resume=retry-host-store").Emit();
++          }
+           LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
+         }
+         return true;
