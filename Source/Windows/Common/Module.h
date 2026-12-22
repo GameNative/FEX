@@ -32,10 +32,20 @@ inline fextl::string GetSectionFilePath(uint64_t Address) {
     return {};
   }
 
-  STRING PathA;
-  RtlUnicodeStringToAnsiString(&PathA, &Buffer.Info.SectionFileName, TRUE);
-  fextl::string Path(PathA.Buffer);
-  RtlFreeAnsiString(&PathA);
+  // Called with ThreadCreationMutex held from the image map notification. Avoid RtlUnicodeStringToAnsiString, which
+  // allocates from the process heap: a thread holding the heap lock can be waiting for ThreadCreationMutex in a memory
+  // allocation notification.
+  const auto& NameW = Buffer.Info.SectionFileName;
+  ULONG Size = 0;
+  if (RtlUnicodeToMultiByteSize(&Size, NameW.Buffer, NameW.Length)) {
+    return {};
+  }
+  fextl::string Path(Size, '\0');
+  ULONG Written = 0;
+  if (RtlUnicodeToMultiByteN(Path.data(), Size, &Written, NameW.Buffer, NameW.Length)) {
+    return {};
+  }
+  Path.resize(Written);
 
   return Path;
 }

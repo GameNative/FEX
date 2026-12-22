@@ -163,7 +163,9 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
       if (!ec) {
         ActiveCodeMapPath = fextl::fmt::format("{}{}.{}.bin", CodeMapDir, ID, Time.QuadPart);
 
-        auto Writer = fextl::make_unique<FEXCore::CodeMapWriter>(*this, false);
+        // Open the file now, at process start: opening it lazily on first use can happen with FEX locks held, and _sopen
+        // allocates from the process heap.
+        auto Writer = fextl::make_unique<FEXCore::CodeMapWriter>(*this, true);
 #ifdef _M_ARM64EC
         Writer->AppendSetMainExecutable(ImageInfo->Info, true);
 #else
@@ -241,10 +243,21 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
   const auto AnsiPath = fextl::fmt::format("\\??\\{}cache\\{}-{:016x}", FEX::Config::GetCacheDirectory(), ID, CodeCacheConfigId);
 
   IO_STATUS_BLOCK IOSB;
-  ScopedUnicodeString CurrentFileName(AnsiPath.c_str());
+  // Converted into FEX's own memory: RtlCreateUnicodeStringFromAsciiz allocates from the process heap, and this runs
+  // with ThreadCreationMutex held while a thread holding the heap lock can be waiting for it in NotifyMemoryAlloc.
+  if (AnsiPath.size() >= UNICODE_STRING_MAX_CHARS) {
+    return;
+  }
+  fextl::vector<WCHAR> PathW(AnsiPath.size() + 1);
+  ULONG PathBytes = 0;
+  if (RtlMultiByteToUnicodeN(PathW.data(), AnsiPath.size() * sizeof(WCHAR), &PathBytes, AnsiPath.data(), AnsiPath.size())) {
+    return;
+  }
+  UNICODE_STRING CurrentFileName {
+    .Length = static_cast<USHORT>(PathBytes), .MaximumLength = static_cast<USHORT>(PathW.size() * sizeof(WCHAR)), .Buffer = PathW.data()};
 
   OBJECT_ATTRIBUTES FileAttr;
-  InitializeObjectAttributes(&FileAttr, &*CurrentFileName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+  InitializeObjectAttributes(&FileAttr, &CurrentFileName, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
   ScopedHandle FileHandle;
   if (NT_SUCCESS(NtOpenFile(&*FileHandle, GENERIC_READ | SYNCHRONIZE, &FileAttr, &IOSB, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
