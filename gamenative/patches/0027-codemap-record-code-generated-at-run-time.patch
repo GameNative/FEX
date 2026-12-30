@@ -1,0 +1,874 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Utkarsh Dalal <utkarsh.dalal@toptal.com>
+Date: Tue, 29 Dec 2026 19:11:17 -0500
+Subject: [PATCH] CodeMap: record code generated at run time
+
+A block was written to the code map only when it lay in a mapped file.
+Code a game generates at start into memory it allocated (HashLink, other
+JIT runtimes, some protectors) therefore never reached a map, and a
+reader that translates ahead of time from maps had none of it.
+
+Extension kind 9 (mask bit 256) declares a generated code region: a
+private allocation, taken whole from its allocation base, in which a
+block was compiled. The region gets an id that does not depend on its
+address: XXH3_64 over the main executable's file id, the allocation's
+size and its number among the regions of that size seen so far in the
+process. Blocks in the region are then ordinary entries with that id and
+the offset from the allocation base. The record also carries the number
+of pages that hold blocks and how many of those were written after a
+block was compiled there, so a reader can drop regions whose code keeps
+changing. With kind 3 on, writes into a region are also reported as kind
+3 records with the region's id.
+
+Bounds per process: 256 regions and 262,144 blocks; what comes after is
+not recorded. Only committed private memory counts, so views of
+sections and images without a file stay out as before.
+
+The allocation is found with NtQueryVirtualMemory the first time a block
+is compiled in it, never from the memory notifications, and the
+notification side (writes, frees) only try-locks. Its end is searched
+with doubling and halving steps, so the number of queries does not grow
+with the number of parts that page protections cut it into. Its size
+includes reserved parts. FEX's own pages that guest code runs through
+(the return instruction on ARM64EC, the syscall instructions on WoW64)
+are not regions.
+
+The translated code does not change with the bit on or off. With the bit
+off nothing is looked up and nothing is written.
+---
+ FEXCore/Source/Interface/Context/Context.h   |  48 ++++-
+ FEXCore/Source/Interface/Core/CodeCache.cpp  |  58 ++++-
+ FEXCore/Source/Interface/Core/Core.cpp       | 216 ++++++++++++++++++-
+ FEXCore/include/FEXCore/Core/CodeCache.h     |  51 +++++
+ FEXCore/include/FEXCore/Core/Context.h       |   4 +
+ FEXCore/include/FEXCore/HLE/SyscallHandler.h |  12 ++
+ Source/Windows/ARM64EC/Module.cpp            |  13 ++
+ Source/Windows/Common/GeneratedCode.h        |  65 ++++++
+ Source/Windows/WOW64/Module.cpp              |  13 ++
+ unittests/APITests/CodeMap.cpp               |  77 +++++++
+ 10 files changed, 550 insertions(+), 7 deletions(-)
+ create mode 100644 Source/Windows/Common/GeneratedCode.h
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 3fbd12f68..4e5cde717 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -14,6 +14,7 @@
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
++#include <FEXCore/fextl/map.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/set.h>
+ #include <FEXCore/fextl/string.h>
+@@ -233,6 +234,7 @@ public:
+     RecordInstructionFamiliesEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::InstructionFamilies::Kind);
+     RecordUnalignedAccesses = Writer && Writer->IsExtensionEnabled(CodeMap::UnalignedAccess::Kind);
+     RecordCodeSummaryEnabled = Writer && Writer->IsExtensionEnabled(CodeMap::CodeSummary::Kind);
++    RecordGeneratedCode = Writer && Writer->IsExtensionEnabled(CodeMap::GeneratedCode::Kind);
+     if (RecordBlockRuns) {
+       BlockRunsContext = this;
+       CPU::CodeBuffer::OnFree = &ContextImpl::CodeBufferFreed;
+@@ -251,6 +253,7 @@ public:
+   }
+   void RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) override;
+   void RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) override;
++  void ForgetGeneratedCodeRegion(uint64_t Base) override;
+ 
+   void FlushCodeMapAtExit(bool MayBlock) override {
+     if (CodeMapWriter) {
+@@ -258,6 +261,7 @@ public:
+       WriteBlockRunsAtExit(MayBlock);
+       WriteInstructionFamiliesAtExit(MayBlock);
+       WriteCodeSummaryAtExit(MayBlock);
++      WriteGeneratedCodeAtExit(MayBlock);
+       CodeMapWriter->FlushAtExit(MayBlock);
+     }
+   }
+@@ -607,10 +611,10 @@ public:
+   fextl::unordered_map<CodeMapFileId, FEXCore::CodeMapWriter::FileFamilies> InstructionFamiliesByFile;
+   bool InstructionFamiliesWriteThrough {};
+ 
+-  // Kinds 5 and 7 are written as state so far: at each kind 1 or kind 4 batch (or, without either, at the first
++  // Kinds 5 and 7, and the counters of kind 9, are written as state so far: at each kind 1 or kind 4 batch (or, without either, at the first
+   // decode after ExecutedBlocksWriteMS since the last write) and at exit, a record only when its state changed.
+   bool WritesCodeMapState() const {
+-    return RecordInstructionFamiliesEnabled || RecordCodeSummaryEnabled;
++    return RecordInstructionFamiliesEnabled || RecordCodeSummaryEnabled || RecordGeneratedCode;
+   }
+   // Called without the batch locks held.
+   void WriteCodeMapState(FEXCore::Core::InternalThreadState* Thread);
+@@ -655,6 +659,46 @@ public:
+   // Hash of the guest bytes of the last translation of each entry in a file.
+   fextl::unordered_map<uint64_t, uint64_t> CodeHashes;
+ 
++  // Code map extension kind 9 (CodeMap::GeneratedCode): code compiled outside every file, by the allocation that
++  // holds it.
++  bool RecordGeneratedCode {};
++  struct GeneratedRegion {
++    CodeMap::GeneratedCode Record;
++    uint64_t Base;
++    // Counters of the region's last record in the code map.
++    uint32_t WrittenCodePages;
++    uint32_t WrittenWrittenPages;
++    // Page numbers in the region: with a recorded block start, and of those, written after that.
++    fextl::unordered_set<uint32_t> CodePages;
++    fextl::unordered_set<uint32_t> WrittenPages;
++  };
++  // Called when code outside every file was compiled at GuestRIP.
++  void RecordGeneratedBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
++  // The functions below are called with GeneratedCodeMutex held.
++  GeneratedRegion* FindGeneratedRegion(uint64_t Address);
++  void AppendGeneratedBlock(GeneratedRegion& Region, uint32_t Index, uint64_t GuestRIP);
++  // Appends a record for each region whose counters changed since its last one. Returns true if one was appended.
++  bool WriteGeneratedCodeState();
++  void WriteGeneratedCodeAtExit(bool MayBlock);
++  // Counts a write to a page that holds translated code. Returns the region and the page's offset in it if the page
++  // lies in a recorded region. Never waits for the lock.
++  std::optional<std::pair<CodeMapFileId, uint32_t>> CountGeneratedCodeWrite(uint64_t Page);
++  // Allocations of 64 KiB blocks that were looked up and are not regions, at most.
++  static constexpr size_t MaxGeneratedCodeMisses = 4096;
++  std::mutex GeneratedCodeMutex;
++  // Every region recorded so far, also those whose allocation was released.
++  fextl::vector<GeneratedRegion> GeneratedRegions;
++  // Allocation base to index in GeneratedRegions, for the regions whose allocation lives.
++  fextl::map<uint64_t, uint32_t> GeneratedRegionsByBase;
++  // Region index << 32 | offset for each block that was recorded.
++  fextl::unordered_set<uint64_t> GeneratedBlocksSeen;
++  // Address >> 16 of code that lies in no region.
++  fextl::unordered_set<uint64_t> GeneratedCodeMisses;
++  std::atomic<bool> GeneratedCodeFull {};
++  // A release found the lock taken: the regions are forgotten at the next block.
++  std::atomic<bool> GeneratedCodeForgetAll {};
++  bool GeneratedCodeWriteThrough {};
++
+   FEXCore::JITSymbols Symbols;
+ 
+   FEXCore::Utils::PooledAllocatorVirtual OpDispatcherAllocator {"FEXMem_OpDispatcher"};
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 87272af9b..e1a698fa2 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -91,6 +91,8 @@ fextl::string CodeMap::GetBaseFilename(const ExecutableFileInfo& MainExecutable,
+ 
+ fextl::map<CodeMapFileId, CodeMap::ParsedContents> CodeMap::ParseCodeMap(std::ifstream& File) {
+   fextl::map<CodeMapFileId, CodeMap::ParsedContents> Ret;
++  // Generated code regions (extension kind 9): their blocks belong to no file.
++  fextl::set<CodeMapFileId> GeneratedRegions;
+   while (true) {
+     Entry Entry;
+     File.read(reinterpret_cast<char*>(&Entry), sizeof(Entry));
+@@ -128,18 +130,30 @@ fextl::map<CodeMapFileId, CodeMap::ParsedContents> CodeMap::ParseCodeMap(std::if
+         break;
+       }
+     } else if (Entry.FileId == Extension::Marker.FileId && Entry.BlockOffset == Extension::Marker.BlockOffset) {
+-      // No extension kind adds blocks: skip the record by its length.
++      // No extension kind adds blocks of a file: skip the record by its length.
+       Extension::Header Header;
+       File.read(reinterpret_cast<char*>(&Header), sizeof(Header));
+       if (!File) {
+         break;
+       }
+-      File.ignore(Header.PayloadBytes);
++      uint32_t Skip = Header.PayloadBytes;
++      if (Header.Kind == GeneratedCode::Kind && Header.Version == GeneratedCode::Version && Skip >= sizeof(GeneratedCode)) {
++        GeneratedCode Region;
++        File.read(reinterpret_cast<char*>(&Region), sizeof(Region));
++        if (!File) {
++          break;
++        }
++        GeneratedRegions.insert(Region.RegionId);
++        Skip -= sizeof(Region);
++      }
++      File.ignore(Skip);
+       if (!File) {
+         break;
+       }
+     } else {
+-      if (!Ret.contains(Entry.FileId)) {
++      if (GeneratedRegions.contains(Entry.FileId)) {
++        // A block of a generated code region: no file to compile it from.
++      } else if (!Ret.contains(Entry.FileId)) {
+         if (Entry.FileId == 0xffff'ffff'ffff'ffff) {
+           ERROR_AND_DIE_FMT("Malformed code map");
+         } else {
+@@ -182,6 +196,14 @@ bool CodeMapWriter::IsWriteEnabled(const ExecutableFileSectionInfo& Section) {
+     return false;
+   }
+ 
++  return IsWriteEnabled();
++}
++
++bool CodeMapWriter::IsWriteEnabled() {
++  if (CodeMapFD == -1) {
++    return false;
++  }
++
+   if (CodeMapFD) {
+     return true;
+   }
+@@ -908,6 +930,35 @@ void CodeMapWriter::AppendUnalignedAccess(const FEXCore::ExecutableFileSectionIn
+   AppendExtension(CodeMap::UnalignedAccess::Kind, CodeMap::UnalignedAccess::Version, std::as_bytes(std::span {&Data, 1}));
+ }
+ 
++CodeMapFileId CodeMap::GeneratedCode::IdOf(CodeMapFileId MainFileId, uint64_t Size, uint32_t Ordinal) {
++  struct FEX_PACKED {
++    uint64_t MainFileId;
++    uint64_t Size;
++    uint32_t Ordinal;
++    char Tag[4];
++  } const Key {MainFileId, Size, Ordinal, {'G', 'G', 'E', 'N'}};
++  static_assert(sizeof(Key) == 24);
++  const CodeMapFileId Id = XXH3_64bits(&Key, sizeof(Key));
++  // All ones introduces a record.
++  return Id == CodeMap::LoadExternalLibrary.FileId ? Id - 1 : Id;
++}
++
++void CodeMapWriter::AppendGeneratedBlock(CodeMapFileId RegionId, uint32_t Offset) {
++  if (!IsExtensionEnabled(CodeMap::GeneratedCode::Kind)) {
++    return;
++  }
++  const CodeMap::Entry DataEntry {RegionId, Offset};
++  AppendData(std::as_bytes(std::span {&DataEntry, 1}));
++}
++
++void CodeMapWriter::AppendGeneratedCodeWrite(CodeMapFileId RegionId, uint32_t PageOffset, uint8_t Reason) {
++  if (!IsExtensionEnabled(CodeMap::GeneratedCode::Kind)) {
++    return;
++  }
++  const CodeMap::CodeWrite Data {RegionId, PageOffset & ~0xfffU, Reason, {}};
++  AppendExtension(CodeMap::CodeWrite::Kind, CodeMap::CodeWrite::Version, std::as_bytes(std::span {&Data, 1}));
++}
++
+ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInfo) {
+   // See CodeMap::ExternalLibraryInfo
+   auto ExternalFileId = FileInfo.FileId;
+@@ -921,6 +972,7 @@ void CodeMapWriter::AppendLibraryLoad(const FEXCore::ExecutableFileInfo& FileInf
+ }
+ 
+ void CodeMapWriter::AppendSetMainExecutable(const FEXCore::ExecutableFileInfo& FileInfo, bool Is64Bit) {
++  MainFileId = FileInfo.FileId;
+   CodeMap::SetExecutableFileId Data {Is64Bit ? CodeMap::SetExecutableFileId::Marker64 : CodeMap::SetExecutableFileId::Marker32, FileInfo.FileId};
+   AppendData(std::span {reinterpret_cast<const std::byte*>(&Data), sizeof(Data)});
+ }
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 98c20e4b0..fc4b0697a 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -937,6 +937,10 @@ void ContextImpl::WriteCodeMapState(FEXCore::Core::InternalThreadState* Thread)
+     auto lk = GuardSignalDeferringSection<std::unique_lock>(CodeSummaryMutex, Thread);
+     Wrote |= WriteCodeSummary();
+   }
++  if (RecordGeneratedCode) {
++    std::scoped_lock lk {GeneratedCodeMutex};
++    Wrote |= WriteGeneratedCodeState();
++  }
+   if (Wrote) {
+     // A process killed from outside keeps what reached the file.
+     CodeMapWriter->CommitBuffered();
+@@ -1054,7 +1058,7 @@ void ContextImpl::RecordIndirectBranch(FEXCore::Core::InternalThreadState* Threa
+ }
+ 
+ void ContextImpl::RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) {
+-  if (!RecordCodeWrites || Length == 0) {
++  if ((!RecordCodeWrites && !RecordGeneratedCode) || Length == 0) {
+     return;
+   }
+ 
+@@ -1071,8 +1075,214 @@ void ContextImpl::RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, ui
+   Pages.erase(std::unique(Pages.begin(), Pages.end()), Pages.end());
+ 
+   for (auto Page : Pages) {
+-    AppendCodeWritePage(Thread, Page, Reason);
++    if (RecordGeneratedCode) {
++      if (const auto Generated = CountGeneratedCodeWrite(Page)) {
++        if (RecordCodeWrites) {
++          {
++            std::scoped_lock lk {CodeWritesMutex};
++            if (CodeWritePages.size() >= MaxCodeWritePages || !CodeWritePages.insert(Page | Reason).second) {
++              continue;
++            }
++          }
++          CodeMapWriter->AppendGeneratedCodeWrite(Generated->first, Generated->second, Reason);
++        }
++        continue;
++      }
++    }
++    if (RecordCodeWrites) {
++      AppendCodeWritePage(Thread, Page, Reason);
++    }
++  }
++}
++
++ContextImpl::GeneratedRegion* ContextImpl::FindGeneratedRegion(uint64_t Address) {
++  auto It = GeneratedRegionsByBase.upper_bound(Address);
++  if (It == GeneratedRegionsByBase.begin()) {
++    return nullptr;
++  }
++  auto& Region = GeneratedRegions[std::prev(It)->second];
++  return Address - Region.Base < Region.Record.Size ? &Region : nullptr;
++}
++
++void ContextImpl::AppendGeneratedBlock(GeneratedRegion& Region, uint32_t Index, uint64_t GuestRIP) {
++  const uint64_t Offset = GuestRIP - Region.Base;
++  if (Offset > std::numeric_limits<uint32_t>::max()) {
++    return;
++  }
++  if (GeneratedBlocksSeen.size() >= CodeMap::GeneratedCode::MaxBlocks) {
++    GeneratedCodeFull.store(true, std::memory_order_relaxed);
++    return;
++  }
++  if (!GeneratedBlocksSeen.insert(uint64_t {Index} << 32 | Offset).second) {
++    return;
++  }
++
++  const bool First = Region.CodePages.empty();
++  if (Region.CodePages.insert(Offset >> 12).second) {
++    ++Region.Record.CodePages;
++  }
++  if (First || (GeneratedCodeWriteThrough && Region.WrittenCodePages != Region.Record.CodePages)) {
++    // The region's record precedes its first block.
++    CodeMapWriter->AppendGeneratedCode(Region.Record);
++    Region.WrittenCodePages = Region.Record.CodePages;
++    Region.WrittenWrittenPages = Region.Record.WrittenPages;
++  }
++  CodeMapWriter->AppendGeneratedBlock(Region.Record.RegionId, static_cast<uint32_t>(Offset));
++}
++
++void ContextImpl::RecordGeneratedBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
++  if (GeneratedCodeFull.load(std::memory_order_relaxed) || !CodeMapWriter->IsWriteEnabled()) {
++    return;
++  }
++  const auto MainFileId = CodeMapWriter->MainExecutableId();
++  if (!MainFileId) {
++    return;
++  }
++
++  // Allocations start at multiples of 64 KiB, so one such block lies in one allocation.
++  const uint64_t MissKey = GuestRIP >> 16;
++  {
++    std::scoped_lock lk {GeneratedCodeMutex};
++    if (GeneratedCodeForgetAll.exchange(false, std::memory_order_relaxed)) {
++      // A release was not applied: every allocation is looked up again.
++      GeneratedRegionsByBase.clear();
++      GeneratedCodeMisses.clear();
++    }
++    if (auto* Region = FindGeneratedRegion(GuestRIP)) {
++      AppendGeneratedBlock(*Region, static_cast<uint32_t>(Region - GeneratedRegions.data()), GuestRIP);
++      return;
++    }
++    if (GeneratedCodeMisses.contains(MissKey)) {
++      return;
++    }
++  }
++
++  // Asked without the lock: the frontend queries the guest's address space.
++  const auto Found = SyscallHandler->LookupGeneratedCodeRegion(Thread, GuestRIP);
++  {
++    std::scoped_lock lk {GeneratedCodeMutex};
++    if (!Found || GuestRIP < Found->Base || GuestRIP - Found->Base >= Found->Size) {
++      if (GeneratedCodeMisses.size() < MaxGeneratedCodeMisses) {
++        GeneratedCodeMisses.insert(MissKey);
++      }
++      return;
++    }
++
++    auto* Region = FindGeneratedRegion(GuestRIP);
++    if (!Region || Region->Base != Found->Base || Region->Record.Size != Found->Size) {
++      // Regions that overlap the allocation were released without notice.
++      for (auto It = GeneratedRegionsByBase.begin(); It != GeneratedRegionsByBase.end();) {
++        const auto& Old = GeneratedRegions[It->second];
++        if (Old.Base < Found->Base + Found->Size && Found->Base < Old.Base + Old.Record.Size) {
++          It = GeneratedRegionsByBase.erase(It);
++        } else {
++          ++It;
++        }
++      }
++      // An allocation of the size of an earlier one at the same place is the same region: a release that could not
++      // be applied forgets every region, and the live ones are found again here.
++      auto Known = std::find_if(GeneratedRegions.begin(), GeneratedRegions.end(), [&](const GeneratedRegion& Other) {
++        return Other.Base == Found->Base && Other.Record.Size == Found->Size;
++      });
++      if (Known == GeneratedRegions.end()) {
++        if (GeneratedRegions.size() >= CodeMap::GeneratedCode::MaxRegions) {
++          // Not recorded, and not looked up again.
++          if (GeneratedCodeMisses.size() < MaxGeneratedCodeMisses) {
++            GeneratedCodeMisses.insert(MissKey);
++          }
++          return;
++        }
++        const auto Ordinal = static_cast<uint32_t>(std::count_if(
++          GeneratedRegions.begin(), GeneratedRegions.end(), [&](const GeneratedRegion& Other) { return Other.Record.Size == Found->Size; }));
++        GeneratedRegions.push_back({
++          .Record =
++            {
++              .RegionId = CodeMap::GeneratedCode::IdOf(*MainFileId, Found->Size, Ordinal),
++              .MainFileId = *MainFileId,
++              .Size = Found->Size,
++              .Ordinal = Ordinal,
++            },
++          .Base = Found->Base,
++        });
++        Known = std::prev(GeneratedRegions.end());
++      }
++      GeneratedRegionsByBase.emplace(Found->Base, static_cast<uint32_t>(Known - GeneratedRegions.begin()));
++      Region = &*Known;
++    }
++    AppendGeneratedBlock(*Region, static_cast<uint32_t>(Region - GeneratedRegions.data()), GuestRIP);
++  }
++
++  // The counters of the regions, with the other state records.
++  WriteCodeMapStateOnSchedule(Thread);
++}
++
++std::optional<std::pair<CodeMapFileId, uint32_t>> ContextImpl::CountGeneratedCodeWrite(uint64_t Page) {
++  // Callers can hold the locks of a guest memory operation, which a thread that records a block may wait for while
++  // it grows a table under this lock: a write that finds the lock taken is not counted.
++  std::unique_lock lk {GeneratedCodeMutex, std::try_to_lock};
++  if (!lk.owns_lock()) {
++    return std::nullopt;
++  }
++  auto* Region = FindGeneratedRegion(Page);
++  if (!Region) {
++    return std::nullopt;
++  }
++  const uint64_t Offset = Page - Region->Base;
++  if (Offset > std::numeric_limits<uint32_t>::max()) {
++    return std::nullopt;
++  }
++  if (Region->CodePages.contains(Offset >> 12) && Region->WrittenPages.insert(Offset >> 12).second) {
++    ++Region->Record.WrittenPages;
++    if (GeneratedCodeWriteThrough) {
++      WriteGeneratedCodeState();
++    }
++  }
++  return std::pair {Region->Record.RegionId, static_cast<uint32_t>(Offset)};
++}
++
++void ContextImpl::ForgetGeneratedCodeRegion(uint64_t Base) {
++  if (!RecordGeneratedCode) {
++    return;
++  }
++  // Called inside the guest's memory operation, like CountGeneratedCodeWrite: never waits.
++  std::unique_lock lk {GeneratedCodeMutex, std::try_to_lock};
++  if (!lk.owns_lock()) {
++    GeneratedCodeForgetAll.store(true, std::memory_order_relaxed);
++    return;
++  }
++  GeneratedRegionsByBase.erase(Base);
++  // What lies there next may be a region.
++  GeneratedCodeMisses.clear();
++}
++
++bool ContextImpl::WriteGeneratedCodeState() {
++  bool Wrote = false;
++  for (auto& Region : GeneratedRegions) {
++    if (Region.WrittenCodePages == Region.Record.CodePages && Region.WrittenWrittenPages == Region.Record.WrittenPages) {
++      continue;
++    }
++    CodeMapWriter->AppendGeneratedCode(Region.Record);
++    Region.WrittenCodePages = Region.Record.CodePages;
++    Region.WrittenWrittenPages = Region.Record.WrittenPages;
++    Wrote = true;
++  }
++  return Wrote;
++}
++
++void ContextImpl::WriteGeneratedCodeAtExit(bool MayBlock) {
++  if (!RecordGeneratedCode) {
++    return;
++  }
++
++  std::unique_lock lk(GeneratedCodeMutex, std::defer_lock);
++  if (MayBlock) {
++    lk.lock();
++  } else if (!lk.try_lock()) {
++    return;
+   }
++  WriteGeneratedCodeState();
++  // Code compiled or written later (for example during DLL detach) adds records at once.
++  GeneratedCodeWriteThrough = true;
+ }
+ 
+ void ContextImpl::AppendCodeWritePage(FEXCore::Core::InternalThreadState* Thread, uint64_t Page, uint8_t Reason,
+@@ -2012,6 +2222,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+ 
+     if (CodeMapWriter && Region && Region->FileStartVA != 0) {
+       CodeMapWriter->AppendBlock(*Region, GuestRIP);
++    } else if (RecordGeneratedCode && (!Region || Region->FileStartVA == 0)) [[unlikely]] {
++      RecordGeneratedBlock(Thread, GuestRIP);
+     }
+   }
+ 
+diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
+index b8a3b7df5..3dadcefed 100644
+--- a/FEXCore/include/FEXCore/Core/CodeCache.h
++++ b/FEXCore/include/FEXCore/Core/CodeCache.h
+@@ -344,6 +344,37 @@ struct CodeMap {
+   };
+   static_assert(sizeof(CodeSummary) == 48);
+ 
++  // Extension kind 9: a generated code region, one private executable allocation of the guest that is not a file
++  // mapping, taken whole (from its allocation base to its end). The region is then recorded like a file: a block
++  // compiled in it is an Entry {RegionId, offset from the allocation base}, each offset once. No library record is
++  // written for it. The id does not depend on where the allocation lies. A region's first record precedes its first
++  // block; later records of the same region carry larger counters, and readers take the last one.
++  struct FEX_PACKED GeneratedCode {
++    static constexpr uint8_t Kind = 9;
++    static constexpr uint8_t Version = 1;
++    // Regions and blocks recorded per process at most. Regions past the limit are not recorded at all.
++    static constexpr size_t MaxRegions = 256;
++    static constexpr size_t MaxBlocks = 1 << 18;
++
++    CodeMapFileId RegionId;
++    // File id of the main executable of the process.
++    CodeMapFileId MainFileId;
++    // Bytes from the allocation base to the end of the allocation.
++    uint64_t Size;
++    // Order of the region among the regions of this size in the process, by first recorded block, from 0.
++    uint32_t Ordinal;
++    uint32_t Flags; // 0
++    // 4 KiB pages of the region that hold the start of a recorded block, so far.
++    uint32_t CodePages;
++    // Of those, pages that were written, made writable or flushed after a block on them was recorded, so far. A
++    // region whose code is generated once keeps this near 0; one that an engine keeps compiling into does not.
++    uint32_t WrittenPages;
++
++    // XXH3_64 of {MainFileId, Size, Ordinal, "GGEN"} (24 bytes, little endian); never the reserved id.
++    static CodeMapFileId IdOf(CodeMapFileId MainFileId, uint64_t Size, uint32_t Ordinal);
++  };
++  static_assert(sizeof(GeneratedCode) == 40);
++
+   struct ParsedContents {
+     fextl::string Filename;
+     fextl::set<uint64_t> Blocks;
+@@ -370,6 +401,8 @@ public:
+ 
+   // Checks if writing is enabled. Calls to this functions may also be interpreted as signals that writes are about to happen
+   bool IsWriteEnabled(const ExecutableFileSectionInfo&);
++  // The same for data that belongs to no file.
++  bool IsWriteEnabled();
+ 
+   void ResetAfterFork() {
+     if (CodeMapFD.value_or(-1) != -1) {
+@@ -459,6 +492,22 @@ public:
+   // Appends an extension kind 3 record for the page that holds Address.
+   void AppendCodeWrite(const FEXCore::ExecutableFileSectionInfo&, uint64_t Address, uint8_t Reason);
+ 
++  // File id of the main executable (AppendSetMainExecutable), if it was set.
++  std::optional<CodeMapFileId> MainExecutableId() const {
++    return MainFileId;
++  }
++
++  // Appends an extension kind 9 record.
++  void AppendGeneratedCode(const CodeMap::GeneratedCode& Region) {
++    AppendExtension(CodeMap::GeneratedCode::Kind, CodeMap::GeneratedCode::Version, std::as_bytes(std::span {&Region, 1}));
++  }
++  // Appends a block of a generated code region whose kind 9 record was appended before. Does nothing if kind 9 is not
++  // enabled.
++  void AppendGeneratedBlock(CodeMapFileId RegionId, uint32_t Offset);
++  // Appends an extension kind 3 record for a page of a generated code region. Does nothing unless kinds 3 and 9 are
++  // both enabled.
++  void AppendGeneratedCodeWrite(CodeMapFileId RegionId, uint32_t PageOffset, uint8_t Reason);
++
+   // Thread-safely commit any pending data to disk
+   void Flush(size_t Offset);
+ 
+@@ -497,6 +546,8 @@ private:
+ 
+   fextl::set<CodeMapFileId> KnownFileIds;
+ 
++  std::optional<CodeMapFileId> MainFileId;
++
+   // std::nullopt: We haven't requested a CodeMapFD yet
+   // value is -1:  We requested a CodeMapFD but FEXServer told us not to write any data
+   // other values: Code map writing is active
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index fbe18d69a..eb0e518f0 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -152,8 +152,12 @@ public:
+   FEX_DEFAULT_VISIBILITY virtual void RecordEntryFlags(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint32_t Flags) = 0;
+   // Records in the code map (extension kind 3) each page in the range that holds translated code of a file.
+   // Call it before the range is invalidated. Reason is one CodeMap::CodeWrite::Reasons bit.
++  // With extension kind 9 the pages of generated code regions are counted too, whether or not kind 3 is written.
+   FEX_DEFAULT_VISIBILITY virtual void
+   RecordCodeWrite(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, uint8_t Reason) = 0;
++  // The guest released the allocation at Base: code that later runs at these addresses belongs to another generated
++  // code region (extension kind 9). Never blocks on a guest memory operation.
++  FEX_DEFAULT_VISIBILITY virtual void ForgetGeneratedCodeRegion(uint64_t Base) = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index 0ba0218e3..b1837c6e5 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -23,6 +23,13 @@ struct ExecutableRangeInfo {
+   bool Writable;
+ };
+ 
++// A private executable allocation of the guest that is not a file mapping: its allocation base and the bytes from
++// there to the end of the allocation.
++struct GeneratedCodeRegion {
++  uint64_t Base;
++  uint64_t Size;
++};
++
+ class SyscallHandler;
+ class SourcecodeResolver;
+ 
+@@ -38,6 +45,11 @@ public:
+   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
+   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
++  // The allocation that holds GuestAddr, for code that lies in no file (code map extension kind 9). Called when such
++  // code was compiled, at most once per allocation while it lives.
++  virtual std::optional<GeneratedCodeRegion> LookupGeneratedCodeRegion(Core::InternalThreadState* Thread, uint64_t GuestAddr) {
++    return std::nullopt;
++  }
+ 
+   virtual void PreCompile() {}
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index a48646d29..6f289bbae 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -37,6 +37,7 @@ $end_info$
+ #include "Common/Exception.h"
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
++#include "Common/GeneratedCode.h"
+ #include "Common/Threads.h"
+ #include "Common/OvercommitTracker.h"
+ #include "Common/TSOHandlerConfig.h"
+@@ -917,6 +918,15 @@ public:
+     return ImageTracker->LookupExecutableFileSection(Address);
+   }
+ 
++  std::optional<FEXCore::HLE::GeneratedCodeRegion> LookupGeneratedCodeRegion(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    auto Region = FEX::Windows::QueryGeneratedCodeRegion(Address);
++    // The page with FEX's own return instruction is not code of the game.
++    if (Region && Region->Base == reinterpret_cast<uint64_t>(X64ReturnInstr)) {
++      return std::nullopt;
++    }
++    return Region;
++  }
++
+   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
+   }
+@@ -1525,6 +1535,9 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+   } else {
+     if (!Status) {
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
++      if (FreeType & MEM_RELEASE) {
++        CTX->ForgetGeneratedCodeRegion(reinterpret_cast<uint64_t>(Address));
++      }
+     }
+     ThreadCreationMutex.unlock();
+   }
+diff --git a/Source/Windows/Common/GeneratedCode.h b/Source/Windows/Common/GeneratedCode.h
+new file mode 100644
+index 000000000..4f8df7101
+--- /dev/null
++++ b/Source/Windows/Common/GeneratedCode.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <FEXCore/HLE/SyscallHandler.h>
++
++#include <cstdint>
++#include <optional>
++#include <windef.h>
++#include <winternl.h>
++
++namespace FEX::Windows {
++/**
++ * @brief The private allocation that holds Address, for code map extension kind 9
++ *
++ * Images and other mapped views are not generated code regions: an image is recorded as a file, and a view can be
++ * written through a second mapping that FEX does not see. Only queries the address space: no lock of FEX is taken
++ * and nothing is allocated.
++ */
++inline std::optional<FEXCore::HLE::GeneratedCodeRegion> QueryGeneratedCodeRegion(uint64_t Address) {
++  constexpr uint64_t Page = 0x1000;
++
++  MEMORY_BASIC_INFORMATION Info;
++  const auto Query = [&Info](uint64_t At) {
++    return NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(At), MemoryBasicInformation, &Info, sizeof(Info), nullptr) == 0;
++  };
++  if (!Query(Address) || Info.State != MEM_COMMIT || Info.Type != MEM_PRIVATE || Info.RegionSize < Page) {
++    return std::nullopt;
++  }
++
++  // The size is that of the whole allocation, reserved parts included, so it does not depend on how much of it is
++  // committed when its first block is compiled.
++  const uint64_t Base = reinterpret_cast<uint64_t>(Info.AllocationBase);
++  const auto Inside = [&](uint64_t At) {
++    return Query(At) && reinterpret_cast<uint64_t>(Info.AllocationBase) == Base;
++  };
++
++  // An allocation is one run of addresses. Its end is found with doubling steps and then by halving, so the number
++  // of queries depends on its size only, not on how many parts page protections have cut it into (FEX write-protects
++  // each page that holds translated code).
++  uint64_t In = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize - Page; // last page known to be inside
++  uint64_t Out = 0;                                                                    // a page known to be outside
++  for (uint64_t Step = 0x10000;; Step *= 2) {
++    const uint64_t Probe = In + Step;
++    if (Step == 0 || Probe < In) {
++      // Past the end of the address space.
++      Out = ~(Page - 1);
++      break;
++    }
++    if (!Inside(Probe)) {
++      Out = Probe;
++      break;
++    }
++    In = Probe;
++  }
++  while (Out - In > Page) {
++    const uint64_t Mid = In + ((Out - In) / 2 & ~(Page - 1));
++    if (Inside(Mid)) {
++      In = Mid;
++    } else {
++      Out = Mid;
++    }
++  }
++  return FEXCore::HLE::GeneratedCodeRegion {Base, Out - Base};
++}
++} // namespace FEX::Windows
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index b432e56df..37b765059 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -39,6 +39,7 @@ $end_info$
+ #include "Common/TSOHandlerConfig.h"
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
++#include "Common/GeneratedCode.h"
+ #include "Common/Threads.h"
+ #include "Common/OvercommitTracker.h"
+ #include "Common/CPUFeatures.h"
+@@ -540,6 +541,15 @@ public:
+     return ImageTracker->LookupExecutableFileSection(Address);
+   }
+ 
++  std::optional<FEXCore::HLE::GeneratedCodeRegion> LookupGeneratedCodeRegion(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
++    auto Region = FEX::Windows::QueryGeneratedCodeRegion(Address);
++    // The page with FEX's own syscall and unix call instructions is not code of the game.
++    if (Region && Region->Base == reinterpret_cast<uint64_t>(BridgeInstrs::Syscall)) {
++      return std::nullopt;
++    }
++    return Region;
++  }
++
+   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
+   }
+@@ -953,6 +963,9 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
+   } else {
+     if (!Status) {
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
++      if (FreeType & MEM_RELEASE) {
++        CTX->ForgetGeneratedCodeRegion(reinterpret_cast<uint64_t>(Address));
++      }
+     }
+     ThreadCreationMutex.unlock();
+   }
+diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
+index a33f9ba5c..720d83668 100644
+--- a/unittests/APITests/CodeMap.cpp
++++ b/unittests/APITests/CodeMap.cpp
+@@ -2,6 +2,7 @@
+ #include <catch2/catch_all.hpp>
+ 
+ #include <FEXCore/Core/CodeCache.h>
++#include <FEXCore/HLE/SourcecodeResolver.h>
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -788,6 +789,82 @@ TEST_CASE("CodeMap - kinds 5 and 7 in a map cut off before exit") {
+   }
+ }
+ 
++TEST_CASE("CodeMap - generated code region ids") {
++  // Shared test vectors: other readers of code maps compute the same ids.
++  CHECK(CodeMap::GeneratedCode::IdOf(0x1122334455667788ULL, 0x2c65000, 0) == 0x48aa191e22b41801ULL);
++  CHECK(CodeMap::GeneratedCode::IdOf(0x1122334455667788ULL, 0x2c65000, 1) == 0x46eb92ae7763531fULL);
++  CHECK(CodeMap::GeneratedCode::IdOf(0xfedcba9876543210ULL, 0x10000, 7) == 0xb63d2e8c3031e13dULL);
++}
++
++TEST_CASE("CodeMap - generated code records") {
++  const uint32_t Kind9 = CodeMap::Extension::KindBit(CodeMap::GeneratedCode::Kind);
++  const uint32_t Kind3 = CodeMap::Extension::KindBit(CodeMap::CodeWrite::Kind);
++  CHECK(Kind9 == 256);
++
++  const CodeMap::GeneratedCode Region {
++    .RegionId = CodeMap::GeneratedCode::IdOf(MainFileId, 0x2c65000, 0),
++    .MainFileId = MainFileId,
++    .Size = 0x2c65000,
++    .Ordinal = 0,
++    .Flags = 0,
++    .CodePages = 2,
++    .WrittenPages = 1,
++  };
++  TestImage Image;
++  auto Write = [&](TempFileOpener& Opener, uint32_t Mask, bool WithRecords) {
++    {
++      FEXCore::CodeMapWriter Writer(Opener, true);
++      Writer.SetExtensionMask(Mask);
++      CHECK(!Writer.MainExecutableId());
++      Writer.AppendSetMainExecutable(Image.File, true);
++      CHECK(Writer.MainExecutableId() == MainFileId);
++      CHECK(Writer.IsWriteEnabled());
++      Writer.AppendBlock(Image.Section, MainBase + 0x1000);
++      if (WithRecords) {
++        Writer.AppendGeneratedCode(Region);
++        Writer.AppendGeneratedBlock(Region.RegionId, 0x1234);
++        Writer.AppendGeneratedBlock(Region.RegionId, 0x2c64ff0);
++        Writer.AppendGeneratedCodeWrite(Region.RegionId, 0x1234, CodeMap::CodeWrite::WriteFault);
++      }
++    }
++    return Opener.Read();
++  };
++
++  // With the bit clear nothing is written, also with kind 3 on.
++  TempFileOpener Plain, Off, OffKind3, On, OnKind3;
++  const auto PlainBytes = Write(Plain, 0, false);
++  CHECK(Write(Off, 0, true) == PlainBytes);
++  CHECK(Write(OffKind3, Kind3, true) == PlainBytes);
++
++  // Shared test vector: the record, then the region's two blocks.
++  const auto Vector = FromHex("ffffffffffffffffdcffffff0901000028000000"
++                              "0118b4221e19aa48" // region id
++                              "8877665544332211" // main executable
++                              "0050c60200000000" // size
++                              "00000000"         // ordinal
++                              "00000000"         // flags
++                              "02000000"         // code pages
++                              "01000000"         // written pages
++                              "0118b4221e19aa4834120000"
++                              "0118b4221e19aa48f04fc602");
++  REQUIRE(Vector.size() == 60 + 2 * 12);
++  const auto OnBytes = Write(On, Kind9, true);
++  REQUIRE(OnBytes.size() == PlainBytes.size() + Vector.size());
++  CHECK(std::vector<uint8_t>(OnBytes.begin() + PlainBytes.size(), OnBytes.end()) == Vector);
++
++  // With kind 3 as well, a write to a page of the region is a kind 3 record with the region's id.
++  const auto Kind3Vector = FromHex("ffffffffffffffffdcffffff03010000100000000118b4221e19aa480010000001000000");
++  const auto OnKind3Bytes = Write(OnKind3, Kind9 | Kind3, true);
++  REQUIRE(OnKind3Bytes.size() == OnBytes.size() + Kind3Vector.size());
++  CHECK(std::vector<uint8_t>(OnKind3Bytes.begin() + OnBytes.size(), OnKind3Bytes.end()) == Kind3Vector);
++
++  // The parser gives a region's blocks to no file and keeps reading.
++  const auto Parsed = OnKind3.Parse();
++  CHECK(Parsed.size() == 1);
++  REQUIRE(Parsed.contains(MainFileId));
++  CHECK(Parsed.at(MainFileId).Blocks == fextl::set<uint64_t> {0x1000});
++}
++
+ TEST_CASE("CodeMap - map on, caching off writes a map with records; both off writes nothing") {
+   CHECK(CodeMap::IsWriterEnabled(true, false, false));
+   CHECK(CodeMap::IsWriterEnabled(false, true, false));

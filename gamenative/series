@@ -24,3 +24,4 @@
 0024-codemap-write-code-maps-without-code-caching.patch
 0025-windows-do-not-use-the-process-heap-under-thread.patch
 0026-opcodedispatcher-flush-df-at-instruction-boundar.patch
+0027-codemap-record-code-generated-at-run-time.patch

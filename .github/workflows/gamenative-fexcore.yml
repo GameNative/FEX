@@ -165,6 +165,49 @@ jobs:
         if-no-files-found: error
         retention-days: 7
 
+  codemap-test:
+    # The code map writer's unit test (unittests/APITests/CodeMap.cpp) needs a native build:
+    # the Windows targets above are built without tests.
+    needs: source
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: actions/download-artifact@v7
+      with:
+        name: source
+
+    - name: Unpack source
+      run: tar -xf source.tar
+
+    - name: Install packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build ccache cmake python3 clang lld nasm
+
+    - name: Cache ccache
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-fex-native-${{ needs.source.outputs.upstream_sha }}-${{ github.sha }}
+        restore-keys: |
+          ccache-fex-native-${{ needs.source.outputs.upstream_sha }}-
+          ccache-fex-native-
+
+    - name: Configure CMake
+      working-directory: fex
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+          -DENABLE_LTO=False -DENABLE_ASSERTIONS=True -DBUILD_TESTING=True \
+          -DBUILD_FEXCONFIG=False -DBUILD_THUNKS=False
+
+    - name: Build the code map test
+      working-directory: fex
+      run: cmake --build build -t CodeMap
+
+    - name: Run the code map test
+      working-directory: fex
+      run: build/Bin/CodeMap
+
   package:
     needs: [source, build]
     runs-on: ubuntu-24.04-arm
