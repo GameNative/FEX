@@ -26,7 +26,12 @@ sections and images without a file stay out as before.
 
 The allocation is found with NtQueryVirtualMemory the first time a block
 is compiled in it, never from the memory notifications, and the
-notification side (writes, frees) only try-locks.
+notification side (writes, frees) only try-locks. Its end is searched
+with doubling and halving steps, so the number of queries does not grow
+with the number of parts that page protections cut it into. Its size
+includes reserved parts. FEX's own pages that guest code runs through
+(the return instruction on ARM64EC, the syscall instructions on WoW64)
+are not regions.
 
 The translated code does not change with the bit on or off. With the bit
 off nothing is looked up and nothing is written.
@@ -37,11 +42,11 @@ off nothing is looked up and nothing is written.
  FEXCore/include/FEXCore/Core/CodeCache.h     |  51 +++++
  FEXCore/include/FEXCore/Core/Context.h       |   4 +
  FEXCore/include/FEXCore/HLE/SyscallHandler.h |  12 ++
- Source/Windows/ARM64EC/Module.cpp            |   8 +
- Source/Windows/Common/GeneratedCode.h        |  43 ++++
- Source/Windows/WOW64/Module.cpp              |   8 +
+ Source/Windows/ARM64EC/Module.cpp            |  13 ++
+ Source/Windows/Common/GeneratedCode.h        |  65 ++++++
+ Source/Windows/WOW64/Module.cpp              |  13 ++
  unittests/APITests/CodeMap.cpp               |  77 +++++++
- 10 files changed, 518 insertions(+), 7 deletions(-)
+ 10 files changed, 550 insertions(+), 7 deletions(-)
  create mode 100644 Source/Windows/Common/GeneratedCode.h
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
@@ -626,7 +631,7 @@ index 0ba0218e3..b1837c6e5 100644
    virtual void PreCompile() {}
  
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index a48646d29..b6263fc22 100644
+index a48646d29..6f289bbae 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -37,6 +37,7 @@ $end_info$
@@ -637,18 +642,23 @@ index a48646d29..b6263fc22 100644
  #include "Common/Threads.h"
  #include "Common/OvercommitTracker.h"
  #include "Common/TSOHandlerConfig.h"
-@@ -917,6 +918,10 @@ public:
+@@ -917,6 +918,15 @@ public:
      return ImageTracker->LookupExecutableFileSection(Address);
    }
  
 +  std::optional<FEXCore::HLE::GeneratedCodeRegion> LookupGeneratedCodeRegion(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
-+    return FEX::Windows::QueryGeneratedCodeRegion(Address);
++    auto Region = FEX::Windows::QueryGeneratedCodeRegion(Address);
++    // The page with FEX's own return instruction is not code of the game.
++    if (Region && Region->Base == reinterpret_cast<uint64_t>(X64ReturnInstr)) {
++      return std::nullopt;
++    }
++    return Region;
 +  }
 +
    void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
      InvalidationTracker->ReprotectRWXIntervals(Start, Length);
    }
-@@ -1525,6 +1530,9 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+@@ -1525,6 +1535,9 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
    } else {
      if (!Status) {
        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
@@ -660,10 +670,10 @@ index a48646d29..b6263fc22 100644
    }
 diff --git a/Source/Windows/Common/GeneratedCode.h b/Source/Windows/Common/GeneratedCode.h
 new file mode 100644
-index 000000000..aed9aa846
+index 000000000..4f8df7101
 --- /dev/null
 +++ b/Source/Windows/Common/GeneratedCode.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,65 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +
@@ -683,32 +693,54 @@ index 000000000..aed9aa846
 + * and nothing is allocated.
 + */
 +inline std::optional<FEXCore::HLE::GeneratedCodeRegion> QueryGeneratedCodeRegion(uint64_t Address) {
-+  // An allocation cut into more parts than this is not walked to its end.
-+  constexpr int MaxParts = 4096;
++  constexpr uint64_t Page = 0x1000;
 +
 +  MEMORY_BASIC_INFORMATION Info;
-+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
-+      Info.State != MEM_COMMIT || Info.Type != MEM_PRIVATE) {
++  const auto Query = [&Info](uint64_t At) {
++    return NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(At), MemoryBasicInformation, &Info, sizeof(Info), nullptr) == 0;
++  };
++  if (!Query(Address) || Info.State != MEM_COMMIT || Info.Type != MEM_PRIVATE || Info.RegionSize < Page) {
 +    return std::nullopt;
 +  }
 +
++  // The size is that of the whole allocation, reserved parts included, so it does not depend on how much of it is
++  // committed when its first block is compiled.
 +  const uint64_t Base = reinterpret_cast<uint64_t>(Info.AllocationBase);
-+  uint64_t Size = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize - Base;
-+  for (int Parts = 0;; ++Parts) {
-+    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Base + Size), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
-+        reinterpret_cast<uint64_t>(Info.AllocationBase) != Base) {
++  const auto Inside = [&](uint64_t At) {
++    return Query(At) && reinterpret_cast<uint64_t>(Info.AllocationBase) == Base;
++  };
++
++  // An allocation is one run of addresses. Its end is found with doubling steps and then by halving, so the number
++  // of queries depends on its size only, not on how many parts page protections have cut it into (FEX write-protects
++  // each page that holds translated code).
++  uint64_t In = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize - Page; // last page known to be inside
++  uint64_t Out = 0;                                                                    // a page known to be outside
++  for (uint64_t Step = 0x10000;; Step *= 2) {
++    const uint64_t Probe = In + Step;
++    if (Step == 0 || Probe < In) {
++      // Past the end of the address space.
++      Out = ~(Page - 1);
 +      break;
 +    }
-+    if (Parts == MaxParts) {
-+      return std::nullopt;
++    if (!Inside(Probe)) {
++      Out = Probe;
++      break;
 +    }
-+    Size += Info.RegionSize;
++    In = Probe;
 +  }
-+  return FEXCore::HLE::GeneratedCodeRegion {Base, Size};
++  while (Out - In > Page) {
++    const uint64_t Mid = In + ((Out - In) / 2 & ~(Page - 1));
++    if (Inside(Mid)) {
++      In = Mid;
++    } else {
++      Out = Mid;
++    }
++  }
++  return FEXCore::HLE::GeneratedCodeRegion {Base, Out - Base};
 +}
 +} // namespace FEX::Windows
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index b432e56df..d2ed5ffb0 100644
+index b432e56df..37b765059 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
 @@ -39,6 +39,7 @@ $end_info$
@@ -719,18 +751,23 @@ index b432e56df..d2ed5ffb0 100644
  #include "Common/Threads.h"
  #include "Common/OvercommitTracker.h"
  #include "Common/CPUFeatures.h"
-@@ -540,6 +541,10 @@ public:
+@@ -540,6 +541,15 @@ public:
      return ImageTracker->LookupExecutableFileSection(Address);
    }
  
 +  std::optional<FEXCore::HLE::GeneratedCodeRegion> LookupGeneratedCodeRegion(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
-+    return FEX::Windows::QueryGeneratedCodeRegion(Address);
++    auto Region = FEX::Windows::QueryGeneratedCodeRegion(Address);
++    // The page with FEX's own syscall and unix call instructions is not code of the game.
++    if (Region && Region->Base == reinterpret_cast<uint64_t>(BridgeInstrs::Syscall)) {
++      return std::nullopt;
++    }
++    return Region;
 +  }
 +
    void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
      InvalidationTracker->ReprotectRWXIntervals(Start, Length);
    }
-@@ -953,6 +958,9 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
+@@ -953,6 +963,9 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
    } else {
      if (!Status) {
        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
