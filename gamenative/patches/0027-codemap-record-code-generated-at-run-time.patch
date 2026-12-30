@@ -40,8 +40,8 @@ off nothing is looked up and nothing is written.
  Source/Windows/ARM64EC/Module.cpp            |   8 +
  Source/Windows/Common/GeneratedCode.h        |  43 ++++
  Source/Windows/WOW64/Module.cpp              |   8 +
- unittests/APITests/CodeMap.cpp               |  76 +++++++
- 10 files changed, 517 insertions(+), 7 deletions(-)
+ unittests/APITests/CodeMap.cpp               |  77 +++++++
+ 10 files changed, 518 insertions(+), 7 deletions(-)
  create mode 100644 Source/Windows/Common/GeneratedCode.h
 
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
@@ -741,10 +741,18 @@ index b432e56df..d2ed5ffb0 100644
      ThreadCreationMutex.unlock();
    }
 diff --git a/unittests/APITests/CodeMap.cpp b/unittests/APITests/CodeMap.cpp
-index a33f9ba5c..0f1bb5428 100644
+index a33f9ba5c..720d83668 100644
 --- a/unittests/APITests/CodeMap.cpp
 +++ b/unittests/APITests/CodeMap.cpp
-@@ -788,6 +788,82 @@ TEST_CASE("CodeMap - kinds 5 and 7 in a map cut off before exit") {
+@@ -2,6 +2,7 @@
+ #include <catch2/catch_all.hpp>
+ 
+ #include <FEXCore/Core/CodeCache.h>
++#include <FEXCore/HLE/SourcecodeResolver.h>
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -788,6 +789,82 @@ TEST_CASE("CodeMap - kinds 5 and 7 in a map cut off before exit") {
    }
  }
  
